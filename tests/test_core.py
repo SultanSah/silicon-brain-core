@@ -1,0 +1,983 @@
+# -*- coding: utf-8 -*-
+"""核心自检。每条硬约束都有一个能失败的测试。
+
+运行：python3 tests/test_core.py
+"""
+from __future__ import annotations
+
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from silicon_core import (  # noqa: E402
+    Authority, CoreError, EnumViolation, FieldMissing, FieldNotDerived, Ledger,
+    Pin, PinViolation, Plugin, PluginRegistry, SetNotRegistered, STEP_KINDS,
+    ToolDecl, ToolNotDeclared, ToolRegistry, digest, make_comparison_record,
+    make_record, make_window_record,
+)
+from silicon_core.criterion import CriterionPlugin, EvalCounters, EvalSet  # noqa: E402
+from silicon_core.governance import Hooks, HookResult, Objection, PublicWindow, SandboxTier  # noqa: E402
+from silicon_core.judgment import Choice, Noul, Score, freeze  # noqa: E402
+from silicon_core.session import Session, run_loop  # noqa: E402
+from silicon_core.trust import (AnchorLog, TrustError, TrustRoot,  # noqa: E402
+                                session_artifact, sign)
+
+PASSED = []
+FAILED = []
+
+
+def check(name):
+    def deco(fn):
+        try:
+            fn()
+            PASSED.append(name)
+        except AssertionError as e:
+            FAILED.append((name, str(e)))
+        except Exception as e:  # noqa: BLE001
+            FAILED.append((name, "%s: %s" % (type(e).__name__, e)))
+        return fn
+    return deco
+
+
+def _sc(v):
+    return lambda s: float(s.get(v, 0.0))
+
+
+def _crit(limit=2, version="1.0", thresholds=None):
+    return CriterionPlugin(
+        name="c", version=version,
+        selection=EvalSet("sel", "择优", ("a", "b"), _sc("x")),
+        holdout=EvalSet("hold", "确认", ("h1", "h2"), _sc("y")),
+        calibration=EvalSet("cal", "标定", ("c1",), _sc("z")),
+        resolution={50: (14.0, 0.5), 480: (6.0, 0.8)},
+        # 阈值登记在判据插件里；未登记的 question_id 一律 fail-closed
+        thresholds=thresholds if thresholds is not None else {
+            "q": 0.5, "q1": 0.5, "q2": 0.5, "读哪些文件": 0.5,
+            "可以安全运行吗": 0.5, "值得继续吗": 0.0,
+        },
+        counters=EvalCounters(limit=limit),
+    )
+
+
+def _tools():
+    t = ToolRegistry()
+    t.declare(ToolDecl("read", "可逆"))
+    t.declare(ToolDecl("rm", "不可逆"))
+    return t
+
+
+def _auth(criterion=None, tools=None):
+    """授权对象——只能由 Session 铸造，这里为测试便利直接铸造。"""
+    return Authority._mint(criterion or _crit(), tools or _tools())
+
+
+def _rec(**over):
+    """基线记录。status / is_risky / eval_set_role 都是派生字段，不得出现。
+    非「不启动」的动作必须声明工具（否则无法判定风险，fail-closed）。"""
+    base = dict(
+        turn=0, step=1, question_type="Choice", question_id="q1", choice="甲",
+        action="act", tool="read", duration=0.1, cost=0.01,
+        eval_set_id=None, score=None, step_kind="候选比较",
+        judgment_hash="0" * 64,
+    )
+    base.update(over)
+    return base
+
+
+def _mk(criterion=None, tools=None, gate_allowed=True, **over):
+    """构造一条合法记录（默认 gate 放行）。"""
+    return make_record(authority=_auth(criterion, tools),
+                       gate_allowed=gate_allowed, **_rec(**over))
+
+
+# ================================================================ 记录
+
+@check("缺必填字段 → 写不进去")
+def _t():
+    kw = _rec()
+    del kw["cost"]
+    try:
+        make_record(authority=_auth(_crit(), _tools()), gate_allowed=True, **kw)
+    except FieldMissing:
+        return
+    raise AssertionError("缺 cost 竟然写进去了")
+
+
+@check("eval_set_role 不得自填")
+def _t():
+    try:
+        make_record(authority=_auth(_crit(), _tools()), **_rec(eval_set_role="择优"))
+    except FieldNotDerived:
+        return
+    raise AssertionError("派生字段被自填却未拒绝")
+
+
+@check("status 不得自填（由闸门结论派生）")
+def _t():
+    try:
+        make_record(authority=_auth(_crit(), _tools()), gate_allowed=True, **_rec(status="完成"))
+    except FieldNotDerived:
+        return
+    raise AssertionError("status 被自填却未拒绝")
+
+
+@check("status 须由 gate_allowed 得出")
+def _t():
+    try:
+        make_record(authority=_auth(_crit(), _tools()), **_rec())
+    except FieldNotDerived:
+        return
+    raise AssertionError("未提供 gate_allowed 却未拒绝")
+
+
+@check("被拦下的动作记为中止，不得记为完成")
+def _t():
+    r = _mk(gate_allowed=False)
+    assert r["status"] == "中止", r["status"]
+
+
+@check("窗口记录：生效必须有零个成立反对")
+def _t():
+    try:
+        make_window_record(change_hash="h", change_fields=["a"], opened_at=0.0,
+                           closed_at=1.0, standing_count=2, outcome="生效")
+    except EnumViolation:
+        return
+    raise AssertionError("有成立反对却记为生效")
+
+
+@check("窗口记录：关闭时刻不得早于开启时刻")
+def _t():
+    try:
+        make_window_record(change_hash="h", change_fields=["a"], opened_at=5.0,
+                           closed_at=1.0, standing_count=0, outcome="生效")
+    except EnumViolation:
+        return
+    raise AssertionError("关闭早于开启却未拒绝")
+
+
+@check("is_risky 不得自填")
+def _t():
+    try:
+        make_record(authority=_auth(_crit(), _tools()), **_rec(is_risky=False))
+    except FieldNotDerived:
+        return
+    raise AssertionError("is_risky 被自填却未拒绝")
+
+
+@check("is_risky 由工具声明派生")
+def _t():
+    r = _mk(tool="rm")
+    assert r["is_risky"] is True, r["is_risky"]
+    r2 = _mk(tool="read")
+    assert r2["is_risky"] is False, r2["is_risky"]
+
+
+@check("【攻击】tool=None 不得绕过风险派生")
+def _t():
+    try:
+        _mk(tool=None)
+    except ToolNotDeclared:
+        return
+    raise AssertionError("tool=None 绕过了风险派生")
+
+
+@check("【攻击】伪造 Authority 不得成功")
+def _t():
+    try:
+        Authority(criterion=_crit(), tools=_tools())
+    except CoreError:
+        return
+    raise AssertionError("伪造 Authority 成功了")
+
+
+@check("【攻击】账本内容篡改必须被 verify 检出")
+def _t():
+    led = Ledger(genesis="g")
+    led.append(_mk())
+    r = led.records[0]
+    assert r["status"] == "完成"
+    r["status"] = "中止"          # 真正的篡改：改内容，不重算哈希
+    ok, where = led.verify()
+    assert ok is False and where == 0, (ok, where)
+
+
+@check("【攻击】账本金额篡改必须被 verify 检出")
+def _t():
+    led = Ledger(genesis="g")
+    led.append(_mk())
+    led.records[0]["cost"] = 0.0   # 把成本改掉
+    ok, where = led.verify()
+    assert ok is False and where == 0, (ok, where)
+
+
+@check("【攻击】无 rec_hash 的记录不得入链")
+def _t():
+    led = Ledger(genesis="g")
+    try:
+        led.append({"随便": "什么"})
+    except CoreError:
+        return
+    raise AssertionError("无 rec_hash 的记录入链了")
+
+
+@check("【攻击】记录不得携带字段集之外的键")
+def _t():
+    try:
+        _mk(outcome="生效", standing_count=7)
+    except EnumViolation:
+        return
+    raise AssertionError("携带窗口字段的裁决留痕被接受")
+
+
+@check("【攻击】Noul 弃权不得执行动作")
+def _t():
+    f = freeze(Noul("q", "证据不足", 0.99), threshold=0.5)
+    assert f.passed is False and f.verdict == "弃权", (f.passed, f.verdict)
+
+
+@check("【攻击】判据在会话中途被篡改 → 拒绝继续")
+def _t():
+    c = _crit()
+    s = Session("s", c, Ledger(genesis="g"), _tools(), Hooks())
+    c.thresholds["q"] = 0.0          # 会话中途改阈值
+    try:
+        s.step_once(judgment=Choice("q", ("甲",), "甲", 0.9),
+                    action={"name": "x", "tool": "read", "step_kind": "候选比较"})
+    except CoreError:
+        return
+    raise AssertionError("判据被篡改后仍继续执行")
+
+
+@check("【攻击】工具风险不得被覆盖声明")
+def _t():
+    t = _tools()
+    try:
+        t.declare(ToolDecl("rm", "可逆"))
+    except CoreError:
+        return
+    raise AssertionError("不可逆工具被覆盖成可逆")
+
+
+@check("【攻击】replay 对无窗口记录必须 fail-closed")
+def _t():
+    led = Ledger(genesis="g")
+    w = PublicWindow(("th.x",), "H9", 1.0, 0.0, ledger=led)
+    ok, where = w.replay()   # 窗口从未关闭 → 账本里没有窗口结果记录
+    assert ok is False, (ok, where)
+
+
+@check("【攻击】别的变更的反对不得中止本变更")
+def _t():
+    w = PublicWindow(("th.x",), "H1", 1.0, 0.0)
+    o = Objection("th.x", "别的变更", "alice", "ev", "a" * 64)
+    assert w.submit(o) is False
+    assert w.close(now=10.0) == "生效"
+
+
+@check("【攻击】证据哈希必须形如哈希")
+def _t():
+    w = PublicWindow(("th.x",), "H1", 1.0, 0.0)
+    o = Objection("th.x", "H1", "alice", "ev", "not-a-hash")
+    assert w.submit(o) is False
+
+
+@check("【攻击】窗口下界锚为 NaN 不得绕过窗口期")
+def _t():
+    w = PublicWindow(("th.x",), "H1", float("nan"), 0.0)
+    try:
+        w.close(now=10.0)
+    except CoreError:
+        return
+    raise AssertionError("NaN 下界锚绕过了窗口期")
+
+
+@check("【攻击】is_risky 缺失或非 bool → 钩子 fail-closed")
+def _t():
+    assert Hooks().gate({"name": "x"}).allow is False
+    assert Hooks().gate({"name": "x", "is_risky": 0}).allow is False
+    assert Hooks().gate({"name": "x", "is_risky": "false"}).allow is False
+
+
+@check("裁决留痕必须带固化判断哈希")
+def _t():
+    kw = _rec()
+    del kw["judgment_hash"]
+    try:
+        make_record(authority=_auth(), gate_allowed=True, **kw)
+    except FieldMissing:
+        return
+    raise AssertionError("缺 judgment_hash 却写入")
+
+
+@check("【攻击】固化判断的 content 不可篡改")
+def _t():
+    f = freeze(Choice("q", ("甲", "乙"), "甲", 0.9), threshold=0.5)
+    try:
+        f.content["picked"] = "乙"
+    except TypeError:
+        pass
+    assert f.verify() is True, "content 可改且哈希不变"
+
+
+@check("【攻击】固化产物被篡改必须被 verify 检出")
+def _t():
+    f = freeze(Choice("q", ("甲", "乙"), "甲", 0.9), threshold=0.5)
+    object.__setattr__(f, "verdict", "乙")     # 绕过 frozen 强行改
+    assert f.verify() is False, "篡改后 verify 仍通过"
+
+
+@check("【攻击】窗口锚构造后不可修改")
+def _t():
+    w = PublicWindow(("th.x",), "H1", 100.0, 0.0)
+    try:
+        w.lower_bound = 0.0
+    except CoreError:
+        return
+    raise AssertionError("窗口下界锚被改了")
+
+
+@check("未声明的工具 → 不得执行（fail-closed）")
+def _t():
+    try:
+        _mk(tool="没声明的工具")
+    except ToolNotDeclared:
+        return
+    raise AssertionError("未声明的工具被接受")
+
+
+@check("role 由 criterion 查表得出")
+def _t():
+    c = _crit()
+    r = _mk(c, eval_set_id=c.holdout.set_id, step_kind="一次性确认")
+    assert r["eval_set_role"] == "确认", r["eval_set_role"]
+
+
+@check("【攻击】未登记的 eval_set_id 不得写入")
+def _t():
+    try:
+        _mk(eval_set_id="我编的集合ID", score=0.99)
+    except SetNotRegistered:
+        return
+    raise AssertionError("未登记的集合 ID 被写入——留出集纪律可被绕过")
+
+
+@check("【攻击】调用方不得自带 role_lookup 伪装集合角色")
+def _t():
+    import inspect
+    sig = inspect.signature(make_record)
+    assert "role_lookup" not in sig.parameters, "make_record 仍接受调用方自带的 role_lookup"
+
+
+@check("留出集得分不得进入候选比较")
+def _t():
+    c = _crit()
+    try:
+        _mk(c, eval_set_id=c.holdout.set_id, step_kind="候选比较")
+    except EnumViolation:
+        return
+    raise AssertionError("留出集得分进入了选择步骤")
+
+
+@check("step_kind 封闭枚举，无「其他」档")
+def _t():
+    assert "其他" not in STEP_KINDS
+    try:
+        _mk(step_kind="其他")
+    except EnumViolation:
+        return
+    raise AssertionError("非法 step_kind 被接受")
+
+
+@check("候选比较记录只能用选择集")
+def _t():
+    c = _crit()
+    try:
+        make_comparison_record(authority=_auth(c), 提案哈希="p", 候选全体哈希="a",
+                               候选ID="c1", eval_set_id=c.holdout.set_id,
+                               得分=0.9, cost=0.0, 淘汰理由="x", 判定器哈希="d")
+    except EnumViolation:
+        return
+    raise AssertionError("候选比较记录用了留出集")
+
+
+@check("窗口结果记录缺字段 → 写不进去")
+def _t():
+    try:
+        make_window_record(change_hash="h", change_fields=["a"], opened_at=0.0)
+    except FieldMissing:
+        return
+    raise AssertionError("窗口结果记录缺字段却写入")
+
+
+# ================================================================ 判据插件
+
+@check("三个集合必须互不相交（比对用例集合）")
+def _t():
+    same = EvalSet("s", "择优", ("a",), _sc("x"))
+    try:
+        CriterionPlugin("c", "1.0", same,
+                        EvalSet("h", "确认", ("a",), _sc("x")),
+                        EvalSet("k", "标定", ("b",), _sc("x")))
+    except ValueError:
+        return
+    raise AssertionError("两集合用例相同却未被拒绝")
+
+
+@check("留出集确认次数超限 → 判污染")
+def _t():
+    c = _crit(limit=1)
+    ok1, _ = c.confirm_once({"y": 1.0})
+    ok2, msg = c.confirm_once({"y": 1.0})
+    assert ok1 is True and ok2 is False and "污染" in msg, msg
+
+
+@check("默认 limit=0 → fail-closed")
+def _t():
+    c = CriterionPlugin("c", "1.0",
+                        EvalSet("s", "择优", ("a",), _sc("x")),
+                        EvalSet("h", "确认", ("b",), _sc("x")),
+                        EvalSet("k", "标定", ("c",), _sc("x")))
+    ok, _ = c.confirm_once({})
+    assert ok is False, "limit=0 时竟然放行"
+
+
+@check("计数器以留出集哈希为键，跨版本继承")
+def _t():
+    old = _crit(limit=5, version="1.0")
+    old.counters.bump(old.holdout.set_id)
+    old.counters.bump(old.holdout.set_id)
+    new = _crit(limit=5, version="2.0")
+    new.counters.carry_over(old.counters)
+    assert new.counters.used[new.holdout.set_id] == 2
+
+
+@check("改进判据 = 新版本，不是分叉")
+def _t():
+    reg = PluginRegistry()
+    p1 = reg.register(_crit(version="1.0").as_plugin())
+    p2 = reg.register(_crit(version="1.1").as_plugin())
+    assert p1 != p2 and len(reg.versions("c")) == 2
+
+
+@check("分辨率表外按最严档；未标定返回 None")
+def _t():
+    c = _crit()
+    assert c.min_detectable(50) == (14.0, 0.5)
+    assert c.min_detectable(999) == (14.0, 0.5)
+    c.resolution = {}
+    assert c.min_detectable(50) is None
+
+
+# ================================================================ 钩子与沙箱
+
+@check("钩子缺失 → fail-closed")
+def _t():
+    r = Hooks().gate({"is_risky": True})
+    assert r.allow is False and "fail-closed" in r.reason
+
+
+@check("钩子崩溃 → fail-closed")
+def _t():
+    def boom(_):
+        raise RuntimeError("x")
+    r = Hooks(pre_tool_use=boom).gate({"is_risky": True})
+    assert r.allow is False and "fail-closed" in r.reason
+
+
+@check("第 5 档沙箱禁 A 类动作")
+def _t():
+    assert SandboxTier.allows_class_a(SandboxTier.NONE) is False
+    assert SandboxTier.allows_class_a(SandboxTier.RULES) is True
+
+
+@check("【攻击】自报 is_risky=False 无法绕过钩子（风险由工具注册表派生）")
+def _t():
+    c = _crit()
+    tools = _tools()
+    s = Session("s", c, Ledger(genesis="g"), tools, Hooks())
+    outs = run_loop(s, steps=[{
+        "judgment": Choice("q", ("删",), "删", 0.9),
+        "action": {"name": "删除", "tool": "rm", "step_kind": "候选比较"},
+    }])
+    assert outs[0].allowed is False, "自报非高风险竟然放行了不可逆动作"
+
+
+# ================================================================ 公开窗口
+
+@check("成立反对 → 自动中止")
+def _t():
+    w = PublicWindow(("th.x",), "h", 1.0, 0.0)
+    assert w.submit(Objection("th.x", "h", "alice", "ev", digest({"e": 1}))) is True
+    assert w.close(now=10.0) == "中止"
+
+
+@check("结构不全的反对 → 不予受理但须记录，不冻结")
+def _t():
+    w = PublicWindow(("th.x",), "h", 1.0, 0.0)
+    assert w.submit(Objection("", "h", "alice", "ev", digest({"e": 1}))) is False
+    assert len(w.objections) == 1, "不予受理的反对也必须留痕"
+    assert w.close(now=10.0) == "生效", "结构不全的反对不应冻结窗口"
+
+
+@check("字段路径不在变更集合内 → 不成立")
+def _t():
+    w = PublicWindow(("th.x",), "h", 1.0, 0.0)
+    assert w.submit(Objection("th.y", "h", "alice", "ev", digest({"e": 1}))) is False
+    assert w.close(now=10.0) == "生效"
+
+
+@check("窗口期未满不得关闭")
+def _t():
+    w = PublicWindow(("th.x",), "h", 100.0, 0.0)
+    try:
+        w.close(now=1.0)
+    except Exception:
+        return
+    raise AssertionError("窗口期未满却关闭了")
+
+
+@check("【红队 B-7】无证据的反对不得冻结窗口（零成本 DoS）")
+def _t():
+    w = PublicWindow(("th.x",), "h", 1.0, 0.0)
+    assert w.submit(Objection("th.x", "h", "alice", "ev", "")) is False
+    assert w.close(now=10.0) == "生效", "无证据的反对仍能冻结窗口"
+
+
+@check("【攻击】窗口结果入链，replay 能检出漏检")
+def _t():
+    led = Ledger(genesis="g")
+    w = PublicWindow(("th.x",), "H1", 1.0, 0.0, ledger=led)
+    assert w.close(now=10.0) == "生效"
+    assert len(led.of_kind("窗口")) == 1, "窗口结果未入链"
+    # 事后出现成立反对 → replay 必须检出
+    w.submit(Objection("th.x", "H1", "alice", "ev", digest({"e": 1})))
+    ok, where = w.replay()
+    assert ok is False and where == "th.x", (ok, where)
+
+
+# ================================================================ 判断
+
+@check("阈值必须真的被应用：未达阈值则判定为「未达阈值」")
+def _t():
+    f = freeze(Choice("q", ("甲", "乙"), "甲", 0.3), threshold=0.9)
+    assert f.passed is False and f.verdict == "未达阈值", (f.passed, f.verdict)
+
+
+@check("达到阈值则判定为所选项")
+def _t():
+    f = freeze(Choice("q", ("甲", "乙"), "甲", 0.95), threshold=0.9)
+    assert f.passed is True and f.verdict == "甲"
+
+
+@check("阈值缺省 → 拒绝（不得默认放行）")
+def _t():
+    try:
+        freeze(Choice("q", ("甲",), "甲", 0.9), threshold=None)
+    except Exception:
+        return
+    raise AssertionError("阈值缺省却放行")
+
+
+@check("阈值越界 → 拒绝")
+def _t():
+    try:
+        freeze(Choice("q", ("甲",), "甲", 0.9), threshold=1.5)
+    except Exception:
+        return
+    raise AssertionError("阈值越界却接受")
+
+
+@check("未登记阈值的问题 → 不得裁决（fail-closed）")
+def _t():
+    s = Session("s", _crit(thresholds={"已知": 0.5}), Ledger(genesis="g"),
+                _tools(), Hooks())
+    try:
+        s.step_once(judgment=Choice("未登记的问题", ("甲",), "甲", 0.9),
+                    action={"name": "x", "tool": "read", "step_kind": "候选比较"})
+    except Exception:
+        return
+    raise AssertionError("未登记阈值的问题被裁决了")
+
+
+@check("未达阈值的判断不得执行动作")
+def _t():
+    s = Session("s", _crit(), Ledger(genesis="g"), _tools(), Hooks())
+    out = s.step_once(judgment=Choice("q", ("删",), "删", 0.1),
+                      action={"name": "删除", "tool": "rm", "step_kind": "候选比较"})
+    assert out.allowed is False and "未达阈值" in out.reason, out.reason
+    assert s.ledger.records[0]["status"] == "中止"
+
+
+@check("action 自带 threshold 不得生效（阈值由判据插件派生）")
+def _t():
+    s = Session("s", _crit(thresholds={"q": 0.9}), Ledger(genesis="g"),
+                _tools(), Hooks())
+    out = s.step_once(judgment=Choice("q", ("删",), "删", 0.3),
+                      action={"name": "删除", "tool": "read",
+                              "threshold": 0.1, "step_kind": "候选比较"})
+    assert out.allowed is False, "调用方自带的低阈值竟然生效了"
+
+
+@check("判断固化后只引用哈希")
+def _t():
+    f = freeze(Choice("q", ("甲", "乙"), "甲", 0.8), threshold=0.5)
+    assert f.reference() == f.product_hash and f.verdict == "甲" and f.passed
+
+
+@check("所选项必须在预声明选项集内")
+def _t():
+    try:
+        Choice("q", ("甲",), "丙", 0.8)
+    except EnumViolation:
+        return
+    raise AssertionError("选项集外的选择被接受")
+
+
+# ================================================================ 哈希链
+
+@check("链重放校验：完好")
+def _t():
+    led = Ledger(genesis="g")
+    for i in range(3):
+        led.append(_mk(step=i))
+    ok, where = led.verify()
+    assert ok and where is None
+
+
+@check("链重放校验：篡改可检出")
+def _t():
+    led = Ledger(genesis="g")
+    led.append(_mk())
+    led.records[0]["rec_hash"] = "tampered"
+    ok, where = led.verify()
+    assert ok is False and where == 0
+
+
+@check("记录按种类可区分")
+def _t():
+    led = Ledger(genesis="g")
+    led.append(_mk())
+    led.append(make_window_record(change_hash="h", change_fields=["a"],
+                                  opened_at=0.0, closed_at=1.0,
+                                  standing_count=0, outcome="生效"))
+    assert len(led.of_kind("留痕")) == 1 and len(led.of_kind("窗口")) == 1
+
+
+# ================================================================ 会话与循环
+
+@check("会话钉住判据版本")
+def _t():
+    c = _crit()
+    s = Session("s1", c, Ledger(genesis="g"), _tools(), Hooks())
+    reg = PluginRegistry()
+    reg.register(c.as_plugin())
+    assert s.pin.resolve(reg, "c").pid == c.as_plugin().pid
+
+
+@check("钉住的版本与实际加载不一致 → PinViolation")
+def _t():
+    c = _crit()
+    s = Session("s1", c, Ledger(genesis="g"), _tools(), Hooks())
+    s.pin.pins["c"] = "c@9.9#deadbeef"
+    reg = PluginRegistry()
+    reg.register(c.as_plugin())
+    try:
+        s.pin.resolve(reg, "c")
+    except PinViolation:
+        return
+    raise AssertionError("钉住版本不符却未拒绝")
+
+
+@check("不启动是一等选项：被选中即停止，且不构成失败")
+def _t():
+    s = Session("s1", _crit(), Ledger(genesis="g"), _tools(), Hooks())
+    outs = run_loop(s, steps=[
+        {"judgment": Choice("q1", ("做", "不启动"), "不启动", 0.9),
+         "action": {"name": "不启动", "tool": None, "step_kind": "候选比较"}},
+        {"judgment": Choice("q2", ("做",), "做", 0.9),
+         "action": {"name": "做", "tool": "read", "step_kind": "候选比较"}},
+    ])
+    assert len(outs) == 1 and outs[0].allowed and outs[0].action == "不启动"
+
+
+@check("高风险动作被钩子拦下 → 记录为中止且停止")
+def _t():
+    s = Session("s1", _crit(), Ledger(genesis="g"), _tools(), Hooks())
+    outs = run_loop(s, steps=[{
+        "judgment": Choice("q", ("删",), "删", 0.9),
+        "action": {"name": "删", "tool": "rm", "step_kind": "候选比较"},
+    }])
+    assert outs[0].allowed is False
+    assert s.ledger.records[0]["status"] == "中止"
+
+
+@check("action 自带 is_risky → 拒绝")
+def _t():
+    s = Session("s1", _crit(), Ledger(genesis="g"), _tools(), Hooks())
+    try:
+        s.step_once(judgment=Choice("q", ("a",), "a", 0.9),
+                    action={"name": "x", "tool": "read", "is_risky": False,
+                            "step_kind": "候选比较"})
+    except FieldNotDerived:
+        return
+    raise AssertionError("action 自带 is_risky 却未拒绝")
+
+
+# ================================================================ 进程外信任
+
+import subprocess  # noqa: E402
+import tempfile  # noqa: E402
+
+from silicon_core import canonical  # noqa: E402
+
+_KEYDIR = tempfile.mkdtemp()
+_PRIV = os.path.join(_KEYDIR, "maintainer.pem")
+_PUB = os.path.join(_KEYDIR, "maintainer.pub")
+_OTHER_PRIV = os.path.join(_KEYDIR, "other.pem")
+subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", _PRIV],
+               check=True, capture_output=True)
+subprocess.run(["openssl", "pkey", "-in", _PRIV, "-pubout", "-out", _PUB],
+               check=True, capture_output=True)
+subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", _OTHER_PRIV],
+               check=True, capture_output=True)
+
+
+def _trust(criterion, tools):
+    art = session_artifact(criterion, tools)
+    sig = sign(canonical(art).encode("utf-8"), _PRIV)
+    return TrustRoot(_PUB, art, sig)
+
+
+@check("签名判据产物：未改动的判据通过校验")
+def _t():
+    c = _crit()
+    _trust(c, _tools()).check(c, _tools())
+
+
+@check("【攻击】改阈值 → 签名产物不符，TrustError")
+def _t():
+    c = _crit()
+    tr = _trust(c, _tools())
+    c.thresholds["q"] = 0.0
+    try:
+        tr.check(c, _tools())
+    except TrustError:
+        return
+    raise AssertionError("改阈值后签名校验仍然通过")
+
+
+@check("【攻击】换评分函数：指纹不变，但签名产物不符")
+def _t():
+    c = _crit()
+    tr = _trust(c, _tools())
+    c2 = CriterionPlugin(
+        name=c.name, version=c.version,
+        selection=EvalSet("sel", "择优", ("a", "b"), lambda s: 1.0),
+        holdout=EvalSet("hold", "确认", ("h1", "h2"), _sc("y")),
+        calibration=EvalSet("cal", "标定", ("c1",), _sc("z")),
+        resolution=dict(c.resolution), thresholds=dict(c.thresholds),
+        counters=EvalCounters(limit=c.counters.limit),
+    )
+    assert c2.as_plugin().pid == c.as_plugin().pid, "前提：换 scorer 后指纹不变"
+    try:
+        tr.check(c2, _tools())
+    except TrustError:
+        return
+    raise AssertionError("换了评分函数却通过签名校验")
+
+
+@check("【攻击】用别的密钥签名 → 拒绝建立信任根")
+def _t():
+    art = session_artifact(_crit(), _tools())
+    sig = sign(canonical(art).encode("utf-8"), _OTHER_PRIV)
+    try:
+        TrustRoot(_PUB, art, sig)
+    except TrustError:
+        return
+    raise AssertionError("非维护者密钥的签名被接受")
+
+
+@check("【红队 C-14/A-3】会话建立后替换判据或工具表 → 拒绝")
+def _t():
+    c = _crit()
+    s = Session("s", c, Ledger(genesis="g"), _tools(), Hooks(),
+                trust=_trust(c, _tools()))
+    for name, value in (("criterion", _crit(version="2.0")), ("tools", _tools())):
+        try:
+            setattr(s, name, value)
+        except CoreError:
+            continue
+        raise AssertionError("会话的 %s 竟然被替换" % name)
+
+
+@check("【红队 A-3】object.__setattr__ 绕过冻结换判据 → 信任根拦下")
+def _t():
+    c = _crit()
+    s = Session("s", c, Ledger(genesis="g"), _tools(), Hooks(),
+                trust=_trust(c, _tools()))
+    object.__setattr__(s, "criterion", CriterionPlugin(
+        name=c.name, version=c.version,
+        selection=EvalSet("sel", "择优", ("a", "b"), lambda s: 1.0),
+        holdout=EvalSet("hold", "确认", ("h1", "h2"), _sc("y")),
+        calibration=EvalSet("cal", "标定", ("c1",), _sc("z")),
+        resolution=dict(c.resolution), thresholds=dict(c.thresholds),
+        counters=EvalCounters(limit=c.counters.limit),
+    ))
+    assert s.criterion.unchanged() is True, "前提：自指校验对换对象无能为力"
+    try:
+        s.step_once(judgment=Choice("q", ("甲",), "甲", 0.9),
+                    action={"name": "x", "tool": "read", "step_kind": "候选比较"})
+    except TrustError:
+        return
+    raise AssertionError("绕过冻结换掉判据对象未被信任根拦下")
+
+
+@check("【红队 C-14】object.__setattr__ 绕过冻结换工具表（rm 报成可逆）→ 信任根拦下")
+def _t():
+    c = _crit()
+    tools = _tools()
+    s = Session("s", c, Ledger(genesis="g"), tools, Hooks(),
+                trust=_trust(c, tools))
+    t2 = ToolRegistry()
+    t2.declare(ToolDecl("rm", "可逆"))
+    object.__setattr__(s, "tools", t2)
+    try:
+        s.step_once(judgment=Choice("q", ("删",), "删", 0.9),
+                    action={"name": "删除", "tool": "rm", "step_kind": "候选比较"})
+    except TrustError:
+        return
+    raise AssertionError("把 rm 报成可逆的工具表未被信任根拦下")
+
+
+@check("【红队 C-2】Noul/未达阈值 + tool=None → 记为中止且有记录，不再崩溃")
+def _t():
+    s = Session("s", _crit(), Ledger(genesis="g"), _tools(), Hooks())
+    out = s.step_once(judgment=Noul("q", "证据不足", 0.9),
+                      action={"name": "不启动", "tool": None,
+                              "step_kind": "候选比较"})
+    assert out.allowed is False
+    assert len(s.ledger.records) == 1
+    assert s.ledger.records[0]["status"] == "中止"
+    s.step_once(judgment=Choice("q", ("甲",), "甲", 0.1),
+                action={"name": "x", "tool": None, "step_kind": "候选比较"})
+    assert len(s.ledger.records) == 2, "未达阈值 + tool=None 也必须留痕"
+
+
+@check("【红队 C-8】gate_allowed 非 bool → 拒绝")
+def _t():
+    for bad in ("false", [0], {"no": 1}, 1):
+        try:
+            make_record(authority=_auth(), gate_allowed=bad, **_rec())
+        except FieldNotDerived:
+            continue
+        raise AssertionError("gate_allowed=%r 竟被接受" % (bad,))
+
+
+@check("【红队 B-2b】停止钩子返回裸 True → fail-closed")
+def _t():
+    r = Hooks(stop=lambda st: True).may_stop({})
+    assert r.allow is False and "fail-closed" in r.reason, r
+
+
+@check("【红队 C-9】Session.record 先复核判据完整性")
+def _t():
+    c = _crit()
+    s = Session("s", c, Ledger(genesis="g"), _tools(), Hooks())
+    c.thresholds["q"] = 0.0
+    try:
+        s.record(gate_allowed=True, **_rec())
+    except CoreError:
+        return
+    raise AssertionError("判据被改后 record 仍然写入")
+
+
+@check("锚定：锚与链一致")
+def _t():
+    led = Ledger(genesis="g")
+    led.append(_mk())
+    log = AnchorLog(os.path.join(_KEYDIR, "a1.jsonl"))
+    log.append(led, session_id="s", criterion_pid="p", signed=True, pubkey_fp="f")
+    assert log.verify(led) == (True, None)
+
+
+@check("【攻击】截断链尾 → 锚校验失败")
+def _t():
+    led = Ledger(genesis="g")
+    led.append(_mk())
+    led.append(_mk(step=2))
+    log = AnchorLog(os.path.join(_KEYDIR, "a2.jsonl"))
+    log.append(led, session_id="s", criterion_pid="p", signed=True, pubkey_fp="f")
+    led.records.pop()
+    ok, why = log.verify(led)
+    assert ok is False and "长度" in why, (ok, why)
+
+
+@check("【攻击】重写最后一条并重算链哈希 → 链自校验通过，锚校验失败")
+def _t():
+    led = Ledger(genesis="g")
+    led.append(_mk())
+    led.append(_mk(step=2))
+    log = AnchorLog(os.path.join(_KEYDIR, "a3.jsonl"))
+    log.append(led, session_id="s", criterion_pid="p", signed=True, pubkey_fp="f")
+    e = led.records[-1]
+    e["cost"] = 999.0
+    body = {k: v for k, v in e.items() if k not in led._CHAIN_KEYS}
+    e["rec_hash"] = digest(body)
+    e["chain_hash"] = digest({"prev": e["prev_hash"], "rec": e["rec_hash"]})
+    assert led.verify()[0] is True, "前提：链自校验对尾部重写无能为力"
+    ok, why = log.verify(led)
+    assert ok is False and "链头" in why, (ok, why)
+
+
+@check("锚定后继续追加 → 未锚定的尾部判失败")
+def _t():
+    led = Ledger(genesis="g")
+    led.append(_mk())
+    log = AnchorLog(os.path.join(_KEYDIR, "a4.jsonl"))
+    log.append(led, session_id="s", criterion_pid="p", signed=True, pubkey_fp="f")
+    led.append(_mk(step=2))
+    ok, why = log.verify(led)
+    assert ok is False, (ok, why)
+
+
+@check("锚文件被改写 → 校验失败且拒绝追加")
+def _t():
+    led = Ledger(genesis="g")
+    log = AnchorLog(os.path.join(_KEYDIR, "a5.jsonl"))
+    log.append(led, session_id="s", criterion_pid="p", signed=True, pubkey_fp="f")
+    log.append(led, session_id="s", criterion_pid="p", signed=True, pubkey_fp="f")
+    entries = log.entries()
+    entries[0]["head"] = "伪造"
+    with open(log.path, "w", encoding="utf-8") as fh:
+        for e in entries:
+            fh.write(canonical(e) + chr(10))
+    ok, why = log.verify(led)
+    assert ok is False and "改写" in why, (ok, why)
+    try:
+        log.append(led, session_id="s", criterion_pid="p", signed=True, pubkey_fp="f")
+    except TrustError:
+        return
+    raise AssertionError("锚文件被改写后仍允许追加")
+
+
+@check("未验签的会话锚定后 signed=False（降级可见，不静默）")
+def _t():
+    s = Session("s", _crit(), Ledger(genesis="g"), _tools(), Hooks())
+    log = AnchorLog(os.path.join(_KEYDIR, "a6.jsonl"))
+    e = s.anchor(log)
+    assert e["signed"] is False and e["pubkey_fp"] is None, e
+
+# ================================================================ 汇总
+
+if __name__ == "__main__":
+    print("通过 %d 项" % len(PASSED))
+    for n in PASSED:
+        print("  ✓", n)
+    if FAILED:
+        print("\n失败 %d 项：" % len(FAILED))
+        for n, e in FAILED:
+            print("  ✗", n, "→", e)
+        sys.exit(1)
+    print("\n全部通过")

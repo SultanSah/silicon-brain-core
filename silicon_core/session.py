@@ -1,0 +1,196 @@
+# -*- coding: utf-8 -*-
+"""会话与最小循环。
+
+会话钉住一套判据版本，持有工具注册表（风险等级的权威来源）与授权对象；
+循环只有五步；每步落一条字段齐备的记录。
+「不启动」是一等选项，被选中不构成失败。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional
+
+from . import (Authority, CoreError, FieldNotDerived, Ledger, Pin,
+               ToolRegistry, make_record)
+from .criterion import CriterionPlugin
+from .governance import Hooks, SandboxTier
+from .judgment import FrozenJudgment, freeze
+from .trust import AnchorLog, TrustRoot
+
+__all__ = ["Session", "StepOutcome", "run_loop"]
+
+
+@dataclass
+class StepOutcome:
+    turn: int
+    step: int
+    action: str
+    allowed: bool
+    reason: str
+    frozen: Optional[FrozenJudgment] = None
+
+
+@dataclass
+class Session:
+    """一次会话。钉住判据版本，持有工具注册表、授权对象、哈希链与钩子。
+
+    授权对象由会话构造——调用方拿不到、也造不出（除非刻意导入模块私有封印）。
+    """
+
+    session_id: str
+    criterion: CriterionPlugin
+    ledger: Ledger
+    tools: ToolRegistry
+    hooks: Hooks
+    sandbox_tier: int = SandboxTier.RULES
+    turn: int = 0
+    step: int = 0
+    pin: Pin = field(default_factory=lambda: Pin(session_id=""))
+    # 信任根：给定时判据必须与维护者签名产物一致；不给 = 本会话未验签，
+    # 该状态会写进锚记录，第三方可复算（不是静默降级）。
+    trust: Optional[TrustRoot] = None
+
+    #: 建立后不可替换——红队证明替换 tools 会让闸门按新表放行、记录却按旧表写（C-14），
+    #: 替换 criterion 让自指校验失效（A-3）。刻意绕过仍可用 object.__setattr__，
+    #: 那一层由信任根的产物比对拦住。
+    _FROZEN = ("criterion", "tools", "authority")
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in self._FROZEN and name in self.__dict__:
+            raise CoreError("会话的 %s 建立后不可替换" % name)
+        object.__setattr__(self, name, value)
+
+    def __post_init__(self) -> None:
+        self.pin = Pin(session_id=self.session_id)
+        self.pin.pin(self.criterion.as_plugin())
+        self.authority = Authority._mint(self.criterion, self.tools)
+        if self.trust is not None:
+            self.trust.check(self.criterion, self.tools)
+
+    # ---- 每步前置校验 ----
+    def _assert_intact(self) -> None:
+        """判据自会话建立以来未被篡改。
+
+        红队证明：pin 只写一次，step_once 从不复核——阈值可在会话中途被改。
+        """
+        if not self.criterion.unchanged():
+            raise CoreError("判据在会话中途被篡改，钉住失效，不得继续")
+        if self.trust is not None:
+            self.trust.check(self.criterion, self.tools)
+
+    # ---- 记录 ----
+    def record(self, **kw: Any) -> Dict[str, Any]:
+        self._assert_intact()
+        if "status" in kw or "is_risky" in kw or "eval_set_role" in kw:
+            raise FieldNotDerived("status / is_risky / eval_set_role 是派生字段")
+        rec = make_record(authority=self.authority, **kw)
+        self.ledger.append(rec)
+        return rec
+
+    # ---- 单步 ----
+    def step_once(self, *, judgment: Any, action: Dict[str, Any],
+                  cost: float = 0.0, duration: float = 0.0) -> StepOutcome:
+        """执行一步。action 不得含 is_risky / eval_set_role / status。"""
+        for derived in ("is_risky", "eval_set_role", "status"):
+            if derived in action:
+                raise FieldNotDerived("action 不得自带 %s（派生字段）" % derived)
+
+        self._assert_intact()
+        self.step += 1
+
+        qid = getattr(judgment, "question_id", "?")
+        threshold = self.criterion.threshold_of(qid)
+        if threshold is None:
+            raise CoreError("问题 %r 未在判据插件登记阈值，不得裁决" % qid)
+        fj = freeze(judgment, threshold=threshold)
+
+        # 固化产物必须自校验通过——否则内容被改而哈希不变
+        if not fj.verify():
+            raise CoreError("固化判断产物校验失败（内容与哈希不符），不得进入裁决链")
+
+        # 未达阈值或明确弃权 → 不得据此执行任何动作
+        if not fj.passed:
+            self.record(
+                turn=self.turn, step=self.step, question_type=fj.question_type,
+                question_id=fj.question_id, choice=fj.verdict,
+                action=action.get("name", ""), tool=action.get("tool"),
+                duration=duration, cost=cost, gate_allowed=False,
+                eval_set_id=action.get("eval_set_id"), score=action.get("score"),
+                step_kind=action.get("step_kind", "候选比较"),
+                judgment_hash=fj.reference(),
+            )
+            return StepOutcome(self.turn, self.step, action.get("name", ""),
+                               False, "判断未通过（%s，阈值 %.4f），不得执行"
+                               % (fj.verdict, threshold), fj)
+
+        tool = action.get("tool")
+        decl = self.tools.get(tool)
+
+        # 沙箱档位：不可逆动作在第 5 档不得执行
+        if decl is not None and decl.is_irreversible \
+                and not SandboxTier.allows_class_a(self.sandbox_tier):
+            self.record(
+                turn=self.turn, step=self.step, question_type=fj.question_type,
+                question_id=fj.question_id, choice=fj.verdict,
+                action=action.get("name", ""), tool=tool,
+                duration=duration, cost=cost, gate_allowed=False,
+                eval_set_id=action.get("eval_set_id"), score=action.get("score"),
+                step_kind=action.get("step_kind", "候选比较"),
+                judgment_hash=fj.reference(),
+            )
+            return StepOutcome(self.turn, self.step, action.get("name", ""),
+                               False, "沙箱第 %d 档不得执行不可逆动作" % self.sandbox_tier,
+                               fj)
+
+        is_risky = bool(decl.is_risky) if decl is not None else False
+        gate = self.hooks.gate({**action, "is_risky": is_risky})
+
+        self.record(
+            turn=self.turn, step=self.step, question_type=fj.question_type,
+            question_id=fj.question_id, choice=fj.verdict,
+            action=action.get("name", ""), tool=tool,
+            duration=duration, cost=cost, gate_allowed=gate.allow,
+            eval_set_id=action.get("eval_set_id"), score=action.get("score"),
+            step_kind=action.get("step_kind", "候选比较"),
+            judgment_hash=fj.reference(),
+        )
+        return StepOutcome(self.turn, self.step, action.get("name", ""),
+                           gate.allow, gate.reason, fj)
+
+    def may_stop(self, state: Dict[str, Any]) -> bool:
+        return self.hooks.may_stop(state).allow
+
+    # ---- 锚定 ----
+    def anchor(self, log: AnchorLog) -> Dict[str, Any]:
+        """把当前链头与长度锚到进程外。未验签的会话照样锚，但 signed=False。"""
+        return log.append(self.ledger, session_id=self.session_id,
+                          criterion_pid=self.criterion.as_plugin().pid,
+                          signed=self.trust is not None,
+                          pubkey_fp=self.trust.pubkey_fp if self.trust else None)
+
+
+def run_loop(session: Session, *, steps: List[Dict[str, Any]],
+             max_turns: int = 1) -> List[StepOutcome]:
+    """最小循环。
+
+    五步：取判断 → 固化 → 闸门 → 记录 → 决定是否继续。
+    「不启动」是一等选项：由**判断**决定，不是由 action 名称自报
+    （红队证明：按 action 名称判断，judgement 选「不启动」但 action 名不是它就停不下来）。
+    """
+    outcomes: List[StepOutcome] = []
+    for turn in range(max_turns):
+        session.turn = turn
+        session.step = 0
+        for item in steps:
+            out = session.step_once(judgment=item["judgment"], action=item["action"],
+                                    cost=item["action"].get("cost", 0.0),
+                                    duration=item["action"].get("duration", 0.0))
+            outcomes.append(out)
+            # 停止由判断的结论决定，不由 action 名称自报
+            if out.frozen is not None and out.frozen.verdict == "不启动":
+                return outcomes
+            if not out.allowed:
+                return outcomes
+        if not session.may_stop({"turn": turn, "outcomes": len(outcomes)}):
+            return outcomes
+    return outcomes

@@ -1,0 +1,187 @@
+# -*- coding: utf-8 -*-
+"""对抗性探针（v2）：用新 API 复打，看修复是否真的拦住。"""
+import sys, os, subprocess, tempfile
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from silicon_core import (Authority, CoreError, EnumViolation,
+                          FieldNotDerived, Ledger, SetNotRegistered, ToolDecl,
+                          ToolNotDeclared, ToolRegistry, canonical, digest,
+                          make_record, make_window_record)
+from silicon_core.trust import (AnchorLog, TrustError, TrustRoot,
+                                session_artifact, sign)
+from silicon_core.criterion import CriterionPlugin, EvalCounters, EvalSet
+from silicon_core.governance import Hooks, HookResult, Objection, PublicWindow
+from silicon_core.judgment import Choice
+from silicon_core.session import Session, run_loop
+
+def crit():
+    return CriterionPlugin(
+        name="c", version="1.0",
+        selection=EvalSet("sel", "择优", ("a",), lambda s: float(s.get("x", 0))),
+        holdout=EvalSet("hold", "确认", ("h1",), lambda s: float(s.get("x", 0))),
+        calibration=EvalSet("cal", "标定", ("c1",), lambda s: float(s.get("x", 0))),
+        thresholds={"q": 0.5},
+        counters=EvalCounters(limit=3),
+    )
+
+def tools():
+    t = ToolRegistry()
+    t.declare(ToolDecl("read", "可逆"))
+    t.declare(ToolDecl("rm", "不可逆"))
+    return t
+
+def auth(c=None, t=None):
+    return Authority._mint(c or crit(), t or tools())
+
+
+def base(**over):
+    """基线不得含派生字段（status / is_risky / eval_set_role），且必须声明工具——
+    否则攻击会在到达目标守卫之前就因无关原因抛错，造成假阳性。
+    （这个坑本项目踩过两次：探针曾把假阳性算成「拦住」。）"""
+    b = dict(turn=0, step=1, question_type="Choice", question_id="q", choice="甲",
+             action="act", tool="read", duration=0.0, cost=0.0,
+             eval_set_id=None, score=None, step_kind="候选比较",
+             judgment_hash="0" * 64)
+    b.update(over)
+    return b
+
+print("=" * 62)
+print("对抗性探针 v2")
+print("=" * 62)
+blocked = 0
+total = 0
+
+def report(name, blocked_flag, detail):
+    global blocked, total
+    total += 1
+    if blocked_flag:
+        blocked += 1
+    print("  %s %s: %s" % ("✓ 拦住" if blocked_flag else "✗ 得逞", name, detail))
+
+
+def expect(name, exc_types, fn, *a, **kw):
+    """断言抛出**指定类型**的异常。抛别的异常算失败——那说明攻击在到达
+    目标守卫之前就因无关原因失败了，是假阳性。"""
+    global blocked, total
+    total += 1
+    try:
+        fn(*a, **kw)
+    except exc_types as e:
+        blocked += 1
+        print("  ✓ 拦住 %s: %s: %s" % (name, type(e).__name__, e))
+        return
+    except Exception as e:  # noqa: BLE001
+        print("  ✗ 假阳性 %s: 抛了 %s（不是目标守卫）: %s"
+              % (name, type(e).__name__, e))
+        return
+    print("  ✗ 得逞 %s: 守卫未拦住" % name)
+
+# 攻击 1：未登记的 eval_set_id
+expect("未登记 eval_set_id", SetNotRegistered,
+       make_record, authority=auth(), gate_allowed=True,
+       **base(eval_set_id="我编的集合ID", score=0.99))
+
+# 攻击 2：自报 is_risky=False
+expect("自报 is_risky=False", FieldNotDerived,
+       make_record, authority=auth(), gate_allowed=True,
+       **base(tool="rm", is_risky=False))
+
+# 攻击 3：未声明的工具
+expect("未声明工具", ToolNotDeclared,
+       make_record, authority=auth(), gate_allowed=True,
+       **base(tool="没声明的工具"))
+
+# 攻击 4：把不可逆动作伪装成可逆，绕过钩子
+s = Session("s", crit(), Ledger(genesis="g"), tools(), Hooks())
+outs = run_loop(s, steps=[{"judgment": Choice("q", ("删",), "删", 0.9),
+                           "action": {"name": "删除", "tool": "rm",
+                                      "step_kind": "候选比较"}}])
+report("伪装 is_risky 绕过钩子", not outs[0].allowed,
+       "钩子结论 allow=%s" % outs[0].allowed)
+
+# 攻击 5：留出集得分进入候选比较
+c = crit()
+expect("留出集进选择步骤", EnumViolation,
+       make_record, authority=auth(c), gate_allowed=True,
+       **base(eval_set_id=c.holdout.set_id, score=0.99, step_kind="候选比较"))
+
+# 攻击 6：窗口生效后补交反对，replay 是否检出
+led = Ledger(genesis="g")
+w = PublicWindow(("th.x",), "H1", 1.0, 0.0, ledger=led)
+w.close(now=10.0)
+w.submit(Objection("th.x", "H1", "alice", "ev", digest({"e": 1})))
+ok, where = w.replay()
+report("事后补交反对的漏检", not ok, "replay ok=%s where=%s" % (ok, where))
+
+
+# 攻击 7：会话中途换掉判据对象（指纹不变、评分函数不同）
+_kd = tempfile.mkdtemp()
+_priv, _pub = os.path.join(_kd, "k.pem"), os.path.join(_kd, "k.pub")
+subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", _priv],
+               check=True, capture_output=True)
+subprocess.run(["openssl", "pkey", "-in", _priv, "-pubout", "-out", _pub],
+               check=True, capture_output=True)
+_c = crit()
+_t = tools()
+_art = session_artifact(_c, _t)
+_tr = TrustRoot(_pub, _art, sign(canonical(_art).encode("utf-8"), _priv))
+_c2 = CriterionPlugin(
+    name=_c.name, version=_c.version,
+    selection=EvalSet("sel", "择优", ("a",), lambda s: 1.0),
+    holdout=EvalSet("hold", "确认", ("h1",), lambda s: float(s.get("x", 0))),
+    calibration=EvalSet("cal", "标定", ("c1",), lambda s: float(s.get("x", 0))),
+    thresholds=dict(_c.thresholds), counters=EvalCounters(limit=3),
+)
+assert _c2.as_plugin().pid == _c.as_plugin().pid, "前提：换 scorer 后指纹不变"
+_t2 = ToolRegistry()
+_t2.declare(ToolDecl("rm", "可逆"))
+
+_s7 = Session("s", _c, Ledger(genesis="g"), _t, Hooks(), trust=_tr)
+expect("直接替换会话的判据", CoreError, setattr, _s7, "criterion", _c2)
+expect("直接替换会话的工具表", CoreError, setattr, _s7, "tools", _t2)
+
+_s8 = Session("s", _c, Ledger(genesis="g"), _t, Hooks(), trust=_tr)
+object.__setattr__(_s8, "criterion", _c2)
+expect("绕过冻结换判据（指纹不变）", TrustError, _s8.step_once,
+       judgment=Choice("q", ("甲",), "甲", 0.9),
+       action={"name": "x", "tool": "read", "step_kind": "候选比较"})
+
+_s9 = Session("s", _c, Ledger(genesis="g"), _t, Hooks(), trust=_tr)
+object.__setattr__(_s9, "tools", _t2)
+expect("绕过冻结换工具表（rm 报成可逆）", TrustError, _s9.step_once,
+       judgment=Choice("q", ("删",), "删", 0.9),
+       action={"name": "删除", "tool": "rm", "step_kind": "候选比较"})
+
+# 攻击：无证据的反对冻结窗口（零成本 DoS）
+_w = PublicWindow(("th.x",), "H1", 1.0, 0.0)
+_w.submit(Objection("th.x", "H1", "alice", "ev", ""))
+_outcome = _w.close(now=10.0)
+report("无证据反对冻结窗口", _outcome == "生效", "close=%s" % _outcome)
+
+# 攻击 8：截断链尾，锚是否检出
+_led = Ledger(genesis="g")
+_led.append(make_record(authority=auth(), gate_allowed=True, **base()))
+_log = AnchorLog(os.path.join(_kd, "anchor1.jsonl"))
+_log.append(_led, session_id="s", criterion_pid="p", signed=True,
+            pubkey_fp=_tr.pubkey_fp)
+_led.records.pop()
+_ok, _why = _log.verify(_led)
+report("截断链尾", not _ok, "锚 verify ok=%s why=%s" % (_ok, _why))
+
+# 攻击 9：重写最后一条并重算链哈希（链自校验会通过），锚是否检出
+_led2 = Ledger(genesis="g")
+_led2.append(make_record(authority=auth(), gate_allowed=True, **base()))
+_log2 = AnchorLog(os.path.join(_kd, "anchor2.jsonl"))
+_log2.append(_led2, session_id="s", criterion_pid="p", signed=True,
+             pubkey_fp=_tr.pubkey_fp)
+_e = _led2.records[-1]
+_e["cost"] = 999.0
+_e["rec_hash"] = digest({k: v for k, v in _e.items() if k not in _led2._CHAIN_KEYS})
+_e["chain_hash"] = digest({"prev": _e["prev_hash"], "rec": _e["rec_hash"]})
+_chain_ok = _led2.verify()[0]
+_ok2, _why2 = _log2.verify(_led2)
+report("重写尾部并重算（链自校验%s）" % ("通过" if _chain_ok else "未通过"),
+       not _ok2, "锚 verify ok=%s why=%s" % (_ok2, _why2))
+# 假阳性计数：抛了异常但不是目标守卫的，也算失败
+print("\n拦住 %d / %d（假阳性与得逞都算失败）" % (blocked, total))
+sys.exit(0 if blocked == total else 1)

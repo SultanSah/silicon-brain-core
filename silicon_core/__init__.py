@@ -1,0 +1,517 @@
+# -*- coding: utf-8 -*-
+"""硅基大脑 · 可执行核心
+====================
+
+设计前提（来自三轮红队与「开源共创」的要求）：
+1. 不可判定的事实不承重——本核心不含任何「某方同意/某方独立」式闸门。
+2. 判据不靠「不可修改」防污染，靠版本化 + 哈希可见 + 会话钉住。
+3. 自称机械可判定的规则，必须能说出它读哪个字段；说不出的不写进核心。
+4. **安全相关字段一律派生，不得自报**——调用方能自填的守卫不是守卫。
+   （这是对抗性探针打出来的：is_risky 自报可伪造、role_lookup 可自带。）
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+__all__ = [
+    "canonical", "digest", "CoreError", "FieldMissing", "FieldNotDerived",
+    "EnumViolation", "PinViolation", "SetNotRegistered", "ToolNotDeclared",
+    "STEP_KINDS", "QUESTION_TYPES", "EVAL_ROLES", "PLUGIN_KINDS", "TOOL_RISKS",
+    "RECORD_FIELDS", "COMPARISON_FIELDS", "WINDOW_FIELDS",
+    "ToolDecl", "ToolRegistry",
+    "make_record", "make_comparison_record", "make_window_record", "Authority",
+    "Ledger", "Plugin", "PluginRegistry", "Pin",
+]
+
+
+# ---------------------------------------------------------------- 基础
+
+class CoreError(Exception):
+    """核心层错误基类。"""
+
+
+class FieldMissing(CoreError):
+    """必填字段缺失——记录在格式上写不进去。"""
+
+
+class FieldNotDerived(CoreError):
+    """派生字段被外部赋值——拒绝。"""
+
+
+class EnumViolation(CoreError):
+    """封闭枚举取值非法。"""
+
+
+class PinViolation(CoreError):
+    """会话钉住的插件版本与实际加载不一致。"""
+
+
+class SetNotRegistered(CoreError):
+    """eval_set_id 不在三集合登记哈希内——不得写入。"""
+
+
+class ToolNotDeclared(CoreError):
+    """工具未在注册表声明——无法判定风险，不得执行。"""
+
+
+def canonical(obj: Any) -> str:
+    """确定性序列化：键排序、无多余空白。同输入必得同字符串。"""
+    return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def digest(obj: Any) -> str:
+    """内容哈希。判据、插件、记录的指纹都用它。"""
+    return hashlib.sha256(canonical(obj).encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------------- 封闭枚举
+
+#: 本步在流程中的种类。没有「其他」档——万能档会让集合身份检查失效。
+STEP_KINDS = frozenset({"候选比较", "参数选择", "一次性确认", "阈值标定"})
+
+#: 类型化判断的三种类型。输出必须落在预先声明的类型内。
+QUESTION_TYPES = frozenset({"Choice", "Score", "Noul"})
+
+#: 评测集合在本步中的角色。**派生字段**，由 eval_set_id 查表得出。
+EVAL_ROLES = frozenset({"择优", "确认", "标定"})
+
+#: 插件种类。
+PLUGIN_KINDS = frozenset({"判据", "工具", "钩子", "记忆"})
+
+#: 工具风险等级。**is_risky 由工具声明派生，不由调用方自报。**
+TOOL_RISKS = frozenset({"可逆", "高风险", "不可逆"})
+
+
+# ---------------------------------------------------------------- 工具注册表
+
+@dataclass(frozen=True)
+class ToolDecl:
+    """工具声明。风险等级在这里声明，**不在调用处自报**。"""
+
+    name: str
+    risk: str
+    permission_level: int = 0
+
+    def __post_init__(self) -> None:
+        if self.risk not in TOOL_RISKS:
+            raise EnumViolation("工具风险等级非法: %r" % self.risk)
+
+    @property
+    def is_risky(self) -> bool:
+        return self.risk in ("高风险", "不可逆")
+
+    @property
+    def is_irreversible(self) -> bool:
+        return self.risk == "不可逆"
+
+
+class ToolRegistry:
+    """工具注册表。**未声明的工具不得执行**——无法判定风险即 fail-closed。"""
+
+    def __init__(self) -> None:
+        self._decls: Dict[str, ToolDecl] = {}
+
+    def declare(self, decl: ToolDecl) -> None:
+        # 红队证明：子类可覆盖 is_risky / is_irreversible 属性而 risk 字段不变，
+        # 声明照样被接受，随后沙箱与风险派生读到 False。
+        if type(decl) is not ToolDecl:
+            raise CoreError("工具声明必须是 ToolDecl 本体，不得是子类: %s"
+                            % type(decl).__name__)
+        old = self._decls.get(decl.name)
+        if old is not None and (old.risk != decl.risk
+                                or old.permission_level != decl.permission_level):
+            raise CoreError(
+                "工具 %s 已声明为 %s/%d，不得覆盖为 %s/%d"
+                % (decl.name, old.risk, old.permission_level,
+                   decl.risk, decl.permission_level))
+        self._decls[decl.name] = decl
+
+    def get(self, name: Optional[str]) -> Optional[ToolDecl]:
+        if name is None:
+            return None
+        if name not in self._decls:
+            raise ToolNotDeclared("工具未声明风险，不得执行: %s" % name)
+        return self._decls[name]
+
+    def names(self) -> List[str]:
+        return sorted(self._decls)
+
+
+# ---------------------------------------------------------------- 三类记录
+
+#: 裁决留痕必填字段。缺任一即无法构成合法记录。
+#: judgment_hash 是固化判断产物的哈希——裁决链只引用它，不读原始概率。
+#: 红队证明：缺这个字段时，固化产物从未进入裁决链，「只引用哈希」是空话。
+RECORD_FIELDS = (
+    "turn", "step", "question_type", "question_id", "choice", "action",
+    "tool", "duration", "cost", "status", "is_risky",
+    "eval_set_id", "eval_set_role", "score", "step_kind", "judgment_hash",
+)
+
+#: 候选比较记录必填字段（5.19 用途）。
+COMPARISON_FIELDS = (
+    "提案哈希", "候选全体哈希", "候选ID", "eval_set_id", "eval_set_role",
+    "得分", "cost", "淘汰理由", "判定器哈希",
+)
+
+#: 公开窗口结果记录必填字段（5.5.10 用途）。replay 读这一类。
+WINDOW_FIELDS = (
+    "change_hash", "change_fields", "opened_at", "closed_at",
+    "standing_count", "outcome",
+)
+
+#: 派生字段——外部赋值即拒绝。
+_DERIVED = frozenset({"eval_set_role", "is_risky", "status"})
+
+#: 模块私有封印。只有持有它才能构造 Authority。
+_SEAL = object()
+
+
+@dataclass(frozen=True)
+class Authority:
+    """记录构造的授权来源。
+
+    为什么需要它：红队证明 make_record(criterion=Any, tools=ToolRegistry)
+    接受任意鸭子类型对象——调用方可以自己造一个判据把留出集映射成「择优」，
+    自己造一个工具表把 rm 报成「可逆」。派生字段的**依据本身**必须来自
+    会话，而不是调用方。
+
+    诚实边界：Python 没有能力安全，调用方理论上可以导入 _SEAL 伪造。
+    本类把「默认 API 是安全的」做到位，不假装能防刻意伪造。
+    """
+
+    criterion: Any
+    tools: Any
+    _seal: Any = None
+
+    def __post_init__(self) -> None:
+        if self._seal is not _SEAL:
+            raise CoreError("Authority 只能由 Session 构造，不得伪造")
+
+    @classmethod
+    def _mint(cls, criterion: Any, tools: Any) -> "Authority":
+        return cls(criterion=criterion, tools=tools, _seal=_SEAL)
+
+#: status 的合法取值（由闸门结论派生，不由调用方自报）。
+STATUSES = frozenset({"完成", "失败", "中止", "交由人"})
+
+
+def _check_supplied(kw: Dict[str, Any], fields: Tuple[str, ...]) -> None:
+    leaked = _DERIVED & set(kw)
+    if leaked:
+        raise FieldNotDerived("派生字段不得由外部赋值: %s" % ", ".join(sorted(leaked)))
+    # 必填集必须排除派生字段——否则既要求调用方提供、又禁止它提供，自相矛盾
+    required = [f for f in fields if f not in _DERIVED]
+    missing = [f for f in required if f not in kw]
+    if missing:
+        raise FieldMissing("缺必填字段，写不进去: %s" % ", ".join(sorted(missing)))
+    # 封闭字段集：多余键一律拒绝。
+    # 红队证明：携带窗口字段的裁决留痕会被 of_kind 读成窗口记录，
+    # 并绕过 make_window_record 的自洽检查。
+    extra = sorted(set(kw) - set(fields))
+    if extra:
+        raise EnumViolation("记录含字段集之外的键，写不进去: %s" % ", ".join(extra))
+
+
+def make_record(*, authority: "Authority",
+                gate_allowed: Optional[bool] = None, **kw: Any) -> Dict[str, Any]:
+    """构造一条裁决留痕。
+
+    硬约束（全部在构造时强制）：
+    1. 缺必填字段 → FieldMissing（写不进去）
+    2. eval_set_role / is_risky / status 是**派生字段**：外部赋值即 FieldNotDerived
+    3. eval_set_id 必须是三集合登记哈希的成员，否则 SetNotRegistered
+    4. eval_set_role 由 criterion 查表得出（调用方不得自带 lookup）
+    5. is_risky 由工具声明派生；工具未声明 → ToolNotDeclared
+    6. status 由闸门结论派生（gate_allowed），调用方不得自报——
+       否则被拦下的动作可以被记成「完成」，账本与现实脱钩
+    7. 留出集（role=确认）得分只能用于一次性确认
+    """
+    _check_supplied(kw, RECORD_FIELDS)
+    rec = dict(kw)
+    criterion = authority.criterion
+    tools = authority.tools
+
+    # gate_allowed 必须是真 bool——红队证明 "false"、[0]、{"no":1} 都被当 truthy，
+    # 被拦下的动作因此被记成「完成」（C-8）。
+    if not isinstance(gate_allowed, bool):
+        raise FieldNotDerived("status 是派生字段，gate_allowed 必须是 bool，实得 %r"
+                              % type(gate_allowed).__name__)
+
+    # judgment_hash 必须形如 64 位十六进制——红队证明空串、None、123、
+    # 「not-a-hash」都被接受，而核心不保存固化产物供复核。
+    jh = rec["judgment_hash"]
+    if not (isinstance(jh, str) and len(jh) == 64
+            and all(c in "0123456789abcdef" for c in jh)):
+        raise EnumViolation("judgment_hash 必须是 64 位小写十六进制，实得 %r" % (jh,))
+
+    # --- tool=None 只在「没有动作被执行」时允许 ---
+    # 红队证明：省略 tool 就跳过风险派生，任意危险动作都能记成无风险。
+    # 判据是**记录是否声称完成了动作**（gate_allowed）加上判断结论是否「不启动」，
+    # 不是 action 名字——红队证明把 action 名写成「不启动」即可跳过工具声明。
+    # 未通过/弃权的判断走 gate_allowed=False，没有动作被执行，因此不需要工具；
+    # v1.3 用 choice!="不启动" 一刀切，让 Noul/未达阈值路径直接崩溃且不写记录（C-2）。
+    if rec["tool"] is None and gate_allowed and rec["choice"] != "不启动":
+        raise ToolNotDeclared("声称完成的判断必须声明工具，否则无法判定风险")
+
+    # --- eval_set_role 派生 + 集合身份强制 ---
+    sid = rec["eval_set_id"]
+    role = criterion.role_of(sid)
+    if sid is not None and role is None:
+        raise SetNotRegistered("eval_set_id 不在三集合登记哈希内，不得写入: %s" % sid)
+    # score 非空时必须绑定已登记集合，否则未标注的分数可进入选择步骤
+    if rec["score"] is not None and role is None:
+        raise SetNotRegistered("带 score 的记录必须绑定已登记的评测集合")
+    rec["eval_set_role"] = role
+
+    # --- is_risky 派生 ---
+    decl = tools.get(rec["tool"])
+    rec["is_risky"] = bool(decl.is_risky) if decl is not None else False
+
+    # --- status 派生：由闸门结论决定 ---
+    rec["status"] = "完成" if gate_allowed else "中止"
+    if rec["status"] not in STATUSES:
+        raise EnumViolation("status 非法: %r" % rec["status"])
+
+    # --- 枚举校验 ---
+    if rec["question_type"] not in QUESTION_TYPES:
+        raise EnumViolation("question_type 非法: %r" % rec["question_type"])
+    if rec["step_kind"] not in STEP_KINDS:
+        raise EnumViolation("step_kind 非法: %r" % rec["step_kind"])
+
+    # --- 集合身份强制：留出集得分不得进入任何选择步骤 ---
+    if rec["eval_set_role"] == "确认" and rec["step_kind"] != "一次性确认":
+        raise EnumViolation(
+            "留出集（role=确认）得分只能用于一次性确认，不得用于 %r" % rec["step_kind"]
+        )
+
+    # --- 留出集确认必须原子消耗计数器（放在所有校验之后，先算哈希再 bump）---
+    # 红队证明：confirm_once 从未被写入路径调用，limit 形同虚设。
+    if rec["eval_set_role"] == "确认":
+        counters = criterion.counters
+        # 键必须是**内容哈希**，与 confirm_once 同一套。
+        # 红队证明：用 set_id（含名称与角色）会导致两套计数互不消耗，
+        # 改名后额度回到 0——上限形同虚设。
+        key = criterion.holdout.content_key
+        if counters.exhausted(key):
+            raise CoreError("留出集确认次数超限（%d），判定已污染，不得再写确认记录"
+                            % counters.limit)
+    # 先完成全部校验与内容哈希，再消耗配额——否则不可序列化的输入
+    # 会在 bump 之后抛错，配额白烧且无记录。
+    rec["rec_hash"] = digest({k: v for k, v in rec.items() if k != "rec_hash"})
+
+    if rec["eval_set_role"] == "确认":
+        criterion.counters.bump(key)
+
+    return rec
+
+
+def make_comparison_record(*, authority: "Authority", **kw: Any) -> Dict[str, Any]:
+    """构造一条候选比较记录（5.19 用途）。
+
+    eval_set_role **只允许取「择优」**——候选比较只能用选择集。
+    """
+    _check_supplied(kw, COMPARISON_FIELDS)
+    rec = dict(kw)
+    criterion = authority.criterion
+    sid = rec["eval_set_id"]
+    role = criterion.role_of(sid)
+    if sid is not None and role is None:
+        raise SetNotRegistered("eval_set_id 不在三集合登记哈希内: %s" % sid)
+    if role != "择优":
+        raise EnumViolation("候选比较记录只能用选择集，实得 role=%r" % role)
+    rec["eval_set_role"] = role
+    rec["rec_hash"] = digest({k: v for k, v in rec.items() if k != "rec_hash"})
+    return rec
+
+
+def make_window_record(**kw: Any) -> Dict[str, Any]:
+    """构造一条公开窗口结果记录。replay 只读这一类。
+
+    **内部自洽强制**：outcome 与 standing_count 必须一致——
+    「生效」必须没有成立反对，「中止」必须有。未决不写记录。
+    """
+    _check_supplied(kw, WINDOW_FIELDS)
+    rec = dict(kw)
+    if rec["outcome"] not in ("生效", "中止"):
+        raise EnumViolation("窗口结果非法（未决不写记录）: %r" % rec["outcome"])
+    if rec["outcome"] == "生效" and rec["standing_count"] != 0:
+        raise EnumViolation("有 %d 个成立反对却记为生效" % rec["standing_count"])
+    if rec["outcome"] == "中止" and rec["standing_count"] == 0:
+        raise EnumViolation("无成立反对却记为中止")
+    if rec["closed_at"] < rec["opened_at"]:
+        raise EnumViolation("关闭时刻早于开启时刻")
+    rec["rec_hash"] = digest({k: v for k, v in rec.items() if k != "rec_hash"})
+    return rec
+
+
+# ---------------------------------------------------------------- 哈希链
+
+@dataclass
+class Ledger:
+    """追加式哈希链。任何记录必须能链回创世指纹；链不上的记录一律无效。
+
+    内部重写无法防止（掌握写权限的一方可以重算整条链）——本类只保证
+    「重写必须重算全链且会被外部锚定比对发现」，不假装能防内部重写。
+    """
+
+    genesis: str
+    records: List[Dict[str, Any]] = field(default_factory=list)
+
+    #: 链自身添加的键，计算内容哈希时必须排除
+    _CHAIN_KEYS = ("prev_hash", "chain_hash", "rec_hash")
+
+    #: 三类记录的封闭字段集。append 入口必须精确匹配其一。
+    _KINDS = (("留痕", RECORD_FIELDS), ("候选比较", COMPARISON_FIELDS),
+              ("窗口", WINDOW_FIELDS))
+
+    def append(self, record: Dict[str, Any]) -> str:
+        if "rec_hash" not in record:
+            raise CoreError("记录缺 rec_hash，不得入链")
+        # 精确字段集匹配（排除链键）——红队证明裸字典可入链，
+        # 且「留痕∪窗口」混合记录会同时命中两类 of_kind。
+        body_keys = {k for k in record if k not in self._CHAIN_KEYS}
+        matched = [name for name, fields in self._KINDS
+                   if body_keys == set(fields)]
+        if not matched:
+            raise CoreError("记录字段集不匹配任何一类封闭记录，拒绝入链: %s"
+                            % sorted(body_keys))
+        prev = self.records[-1]["chain_hash"] if self.records else self.genesis
+        entry = dict(record)
+        entry["prev_hash"] = prev
+        entry["chain_hash"] = digest({"prev": prev, "rec": entry["rec_hash"]})
+        self.records.append(entry)
+        return entry["chain_hash"]
+
+    def verify(self) -> Tuple[bool, Optional[int]]:
+        """重放校验。返回 (是否完好, 第一个断裂位置)。
+
+        必须重算每条记录的 rec_hash 并与内容比对——
+        红队证明：只校验 chain_hash 不够，因为 chain_hash 只承诺
+        rec_hash 这个字符串、不承诺内容；改掉 status/is_risky/cost 后
+        链校验仍会通过，连重算全链都不需要。
+        """
+        prev = self.genesis
+        for i, e in enumerate(self.records):
+            if e.get("prev_hash") != prev:
+                return False, i
+            body = {k: v for k, v in e.items() if k not in self._CHAIN_KEYS}
+            if digest(body) != e.get("rec_hash"):
+                return False, i
+            expect = digest({"prev": prev, "rec": e["rec_hash"]})
+            if e.get("chain_hash") != expect:
+                return False, i
+            prev = e["chain_hash"]
+        return True, None
+
+    def head(self) -> str:
+        return self.records[-1]["chain_hash"] if self.records else self.genesis
+
+    def of_kind(self, kind: str) -> List[Dict[str, Any]]:
+        """按记录种类筛选。种类由字段集区分，不靠额外标记字段。"""
+        fields = {"留痕": RECORD_FIELDS, "候选比较": COMPARISON_FIELDS,
+                  "窗口": WINDOW_FIELDS}[kind]
+        return [r for r in self.records
+                if {k for k in r if k not in self._CHAIN_KEYS} == set(fields)]
+
+
+# ---------------------------------------------------------------- 插件
+
+@dataclass(frozen=True)
+class Plugin:
+    """插件：能力差异的载体。
+
+    判据、工具、钩子、记忆都是插件。插件**不修改核心**，只向核心注册能力。
+    身份由 (name, version, content_hash) 决定；安装时来源与哈希可见，
+    不依赖信任作者。
+    """
+
+    name: str
+    version: str
+    kind: str
+    payload: Dict[str, Any]
+    source: str = "unknown"
+    license: str = "unspecified"
+
+    def __post_init__(self) -> None:
+        if self.kind not in PLUGIN_KINDS:
+            raise EnumViolation("插件种类非法: %r" % self.kind)
+
+    @property
+    def content_hash(self) -> str:
+        return digest({"name": self.name, "version": self.version,
+                       "kind": self.kind, "payload": self.payload})
+
+    @property
+    def pid(self) -> str:
+        """插件身份：name@version#hash前12位。"""
+        return "%s@%s#%s" % (self.name, self.version, self.content_hash[:12])
+
+    def manifest(self) -> Dict[str, Any]:
+        """安装时显示的信息——来源、版本、完整性摘要、许可证。"""
+        return {"pid": self.pid, "kind": self.kind, "source": self.source,
+                "license": self.license, "content_hash": self.content_hash}
+
+
+class PluginRegistry:
+    """插件注册表。多版本并存；会话钉住具体版本。"""
+
+    def __init__(self) -> None:
+        self._by_pid: Dict[str, Plugin] = {}
+        self._by_name: Dict[str, List[str]] = {}
+
+    def register(self, plugin: Plugin) -> str:
+        pid = plugin.pid
+        if pid in self._by_pid:
+            return pid  # 幂等：同内容重复注册不报错
+        self._by_pid[pid] = plugin
+        self._by_name.setdefault(plugin.name, []).append(pid)
+        return pid
+
+    def get(self, pid: str) -> Plugin:
+        if pid not in self._by_pid:
+            raise CoreError("插件未注册: %s" % pid)
+        return self._by_pid[pid]
+
+    def versions(self, name: str) -> List[str]:
+        return list(self._by_name.get(name, []))
+
+    def all_pids(self) -> List[str]:
+        return sorted(self._by_pid)
+
+
+@dataclass
+class Pin:
+    """会话级版本钉住。
+
+    这是本核心取代「判据不可修改」的机制：
+    - 判据是版本化插件，不是宪法条款；改进判据 = 发布新版本，不 = 分叉身份
+    - 一次会话钉住一套判据版本；升级须开新会话
+    - 「冻结」靠哈希可见 + 版本钉住 + 可复现，不靠不可修改
+    """
+
+    session_id: str
+    pins: Dict[str, str] = field(default_factory=dict)  # name -> pid
+
+    def pin(self, plugin: Plugin) -> None:
+        self.pins[plugin.name] = plugin.pid
+
+    def resolve(self, registry: PluginRegistry, name: str) -> Plugin:
+        pid = self.pins.get(name)
+        if pid is None:
+            raise PinViolation("会话 %s 未钉住插件 %s" % (self.session_id, name))
+        # 钉住了但注册表里没有：这是钉住与实际加载不一致，不是「未注册」，
+        # 报错类型必须能区分——否则调用方会把它误当成注册表问题去修。
+        if pid not in registry.all_pids():
+            raise PinViolation("会话 %s 钉住的插件未加载: %s" % (self.session_id, pid))
+        plugin = registry.get(pid)
+        if plugin.name != name:
+            raise PinViolation("钉住的插件名不符: %s != %s" % (plugin.name, name))
+        # 红队证明：只比 name 不够——payload 可变，resolve 会返回内容已变的插件
+        if plugin.pid != pid:
+            raise PinViolation("插件内容已变（钉住 %s，实际 %s），钉住失效"
+                               % (pid, plugin.pid))
+        return plugin

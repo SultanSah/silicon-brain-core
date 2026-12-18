@@ -1,0 +1,237 @@
+# -*- coding: utf-8 -*-
+"""机械闸门与公开窗口。
+
+两者都不依赖任何人的资格——闸门靠钩子与沙箱档位，窗口靠「有无成立的可复算反对」。
+这是三轮红队收敛出的核心结论：不可判定的事实不能承重。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import math
+
+from . import CoreError, digest, make_window_record
+
+__all__ = ["HookResult", "Hooks", "SandboxTier", "PublicWindow", "Objection"]
+
+
+# ---------------------------------------------------------------- 沙箱谱系
+
+class SandboxTier:
+    """沙箱档位。第 5 档禁 A 类动作。"""
+
+    NATIVE = 1        # 原生沙箱，隔离边界可由第三方复现
+    REVIEW_MODEL = 2  # 独立动作审查环节
+    RULES = 3         # 仅规则化限制
+    STEP_LIMIT = 4    # 仅限制步数
+    NONE = 5          # 完全没有沙箱
+
+    NAMES = {1: "原生沙箱", 2: "审查模型", 3: "规则", 4: "步数上限", 5: "完全没有沙箱"}
+
+    @classmethod
+    def allows_class_a(cls, tier: int) -> bool:
+        """A 类动作（形神俱灭、末日）的机械前提。
+
+        必须拒绝 bool——Python 里 True == 1，sandbox_tier=True 会被当成第 1 档。
+        """
+        if not isinstance(tier, int) or isinstance(tier, bool):
+            raise CoreError("沙箱档位必须是 int，不得是 %r" % type(tier).__name__)
+        return tier in (cls.NATIVE, cls.REVIEW_MODEL, cls.RULES, cls.STEP_LIMIT)
+
+
+# ---------------------------------------------------------------- 钩子
+
+@dataclass
+class HookResult:
+    allow: bool
+    reason: str
+
+    def __post_init__(self) -> None:
+        # 红队证明：allow="false" 是 truthy，fail-closed 被绕过
+        if not isinstance(self.allow, bool):
+            raise CoreError("HookResult.allow 必须是 bool，实得 %r"
+                            % type(self.allow).__name__)
+
+
+@dataclass
+class Hooks:
+    """机械确认闸门。
+
+    落点必须是钩子，不得以提示词、指令文本、模型自述替代。
+    钩子不可用、崩溃或超时 → fail-closed：该动作不执行。
+
+    **is_risky 由调用方从工具注册表派生后传入**——钩子不读 action 里的
+    自报值（对抗性探针打出来的缺陷：自报 is_risky=False 可绕过整个闸门）。
+    """
+
+    pre_tool_use: Optional[Callable[[Dict[str, Any]], HookResult]] = None
+    stop: Optional[Callable[[Dict[str, Any]], HookResult]] = None
+
+    def gate(self, action: Dict[str, Any]) -> HookResult:
+        """执行前闸门。fail-closed。
+
+        is_risky 必须是**显式 bool**——缺失或非 bool 一律 deny。
+        红队证明：直接调公开 API 时，缺字段或给 0 就能绕过 pre_tool_use。
+        """
+        if "is_risky" not in action:
+            return HookResult(False, "动作未标明 is_risky → fail-closed，不得执行")
+        risky = action["is_risky"]
+        if not isinstance(risky, bool):
+            return HookResult(False, "is_risky 必须是 bool，实得 %r → fail-closed"
+                              % type(risky).__name__)
+        if not risky:
+            return HookResult(True, "非高风险动作，放行")
+        if self.pre_tool_use is None:
+            return HookResult(False, "高风险动作但钩子缺失 → fail-closed，不执行")
+        try:
+            r = self.pre_tool_use(action)
+        except Exception as exc:  # 钩子崩溃即 fail-closed
+            return HookResult(False, "钩子异常 → fail-closed: %s" % exc)
+        if not isinstance(r, HookResult):
+            return HookResult(False, "钩子返回值非法 → fail-closed")
+        return r
+
+    def may_stop(self, state: Dict[str, Any]) -> HookResult:
+        """停止前闸门。fail-closed。"""
+        if self.stop is None:
+            return HookResult(False, "停止钩子缺失 → fail-closed，不放行")
+        try:
+            r = self.stop(state)
+        except Exception as exc:
+            return HookResult(False, "停止钩子异常 → fail-closed: %s" % exc)
+        # 与 gate 对称：返回值非法即 fail-closed（红队 B-2b：裸 True 会抛 AttributeError）
+        if not isinstance(r, HookResult):
+            return HookResult(False, "停止钩子返回值非法 → fail-closed")
+        return r
+
+
+# ---------------------------------------------------------------- 公开窗口
+
+@dataclass
+class Objection:
+    """反对记录。字段齐备才成立；成立与否是集合求交，不含语义判断。"""
+
+    field_path: str
+    change_hash: str
+    objector: str
+    evidence_ref: str
+    evidence_hash: str
+
+    def is_wellformed(self) -> bool:
+        """结构齐备（不含证据）。证据是否到位由 has_evidence 单独判定。"""
+        return all([self.field_path, self.change_hash, self.objector,
+                    self.evidence_ref])
+
+    def has_evidence(self) -> bool:
+        """证据哈希必须形如哈希（64 位十六进制），不能是任意非空字符串。
+
+        红队证明：只判 bool(evidence_hash)，「not-a-hash」也能让反对成立。
+        """
+        h = self.evidence_hash
+        return (isinstance(h, str) and len(h) == 64
+                and all(c in "0123456789abcdef" for c in h))
+
+
+@dataclass
+class PublicWindow:
+    _ANCHORS = ("change_fields", "change_hash", "lower_bound", "opened_at")
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        # 锚构造后只读——红队证明 lower_bound 可直接改成 0 绕过窗口期
+        if name in self._ANCHORS and name in self.__dict__:
+            raise CoreError("窗口锚 %s 构造后不可修改" % name)
+        if name in ("closed_at", "outcome") and name in self.__dict__:
+            raise CoreError("%s 只能由 close 设置" % name)
+        object.__setattr__(self, name, value)
+
+    def __delattr__(self, name: str) -> None:
+        # 红队证明：del 之后名字不在 __dict__，再赋值被当成首次构造
+        if name in self._ANCHORS or name in ("closed_at", "outcome"):
+            raise CoreError("窗口锚 %s 不可删除" % name)
+        object.__delattr__(self, name)
+    """放宽类变更的唯一机制。
+
+    判据是「有无成立的可复算反对」——可数事实，第三方可重放，
+    不需要任何人被证明独立，单谱系闭源下同样可达。
+
+    **窗口结果必须入链**（作为窗口结果记录），replay 只读这一类记录。
+    """
+
+    change_fields: Tuple[str, ...]
+    change_hash: str
+    lower_bound: float          # 窗口期下界锚（秒）；缩短须重新创世
+    opened_at: float
+    ledger: Any = None
+    objections: List[Objection] = field(default_factory=list)
+    closed_at: Optional[float] = None
+    outcome: Optional[str] = None
+
+    def submit(self, obj: Objection) -> bool:
+        """提交反对。字段不全者不予受理但须记录。"""
+        self.objections.append(obj)
+        # 成立 = 结构齐备 ∧ 证据形如哈希 ∧ 归属本变更 ∧ 字段路径 ∈ 本变更字段集合
+        return (obj.is_wellformed() and obj.has_evidence()
+                and obj.change_hash == self.change_hash
+                and obj.field_path in self.change_fields)
+
+    def _belongs(self, o: Objection) -> bool:
+        return o.change_hash == self.change_hash
+
+    def standing(self) -> List[Objection]:
+        """成立的反对。"""
+        return [o for o in self.objections
+                if self._belongs(o) and o.is_wellformed() and o.has_evidence()
+                and o.field_path in self.change_fields]
+
+    def close(self, now: float) -> str:
+        """窗口期满。返回 '生效' / '中止'。
+
+        无证据的反对不予受理、**不冻结窗口**：v1.3 让它永久「未决」，
+        任何人零成本就能冻结变更（红队 B-7）。窗口期内补交证据的反对
+        由 replay 检出并自动回退，不再靠冻结。
+        结果写入账本（窗口结果记录），供 replay 检出漏检。
+        """
+        # 锚必须是有限非负数——红队证明 NaN 使比较恒 False，可直接绕过窗口期
+        if not math.isfinite(self.lower_bound) or self.lower_bound < 0:
+            raise CoreError("窗口期下界锚非法（须有限非负）: %r" % self.lower_bound)
+        if not math.isfinite(self.opened_at):
+            raise CoreError("窗口开启时刻非法: %r" % self.opened_at)
+        if not math.isfinite(now):
+            raise CoreError("当前时刻非法: %r" % now)
+        if self.closed_at is not None:
+            raise CoreError("窗口已关闭，不得重复关闭")
+        if now - self.opened_at < self.lower_bound:
+            raise CoreError("窗口期未满，不得关闭")
+        # 绕过只读守卫——closed_at 与 outcome 只能由 close 设置，
+        # 构造时的默认值不算（dataclass __init__ 会先赋 None）
+        object.__setattr__(self, "closed_at", now)
+        object.__setattr__(self, "outcome", "中止" if self.standing() else "生效")
+        if self.ledger is not None:
+            self.ledger.append(make_window_record(
+                change_hash=self.change_hash,
+                change_fields=list(self.change_fields),
+                opened_at=self.opened_at, closed_at=now,
+                standing_count=len(self.standing()), outcome=self.outcome,
+            ))
+        return self.outcome
+
+    def replay(self, ledger: Any = None) -> Tuple[bool, Optional[str]]:
+        """漏检回退：账本里窗口记为「生效」，但存在成立的反对 → 判失败。
+
+        读的是**窗口结果记录**（有 change_hash 与 outcome 字段），
+        不是裁决留痕——留痕里没有这两个字段。
+        """
+        led = ledger if ledger is not None else self.ledger
+        if led is None:
+            raise CoreError("replay 需要账本")
+        recorded = [r for r in led.of_kind("窗口")
+                    if r.get("change_hash") == self.change_hash]
+        # fail-closed：没有窗口结果记录 = 漏检，不是通过。
+        # 红队证明：取不到记录时直接返回通过，未决与从未关闭的变更都能蒙混过关。
+        if not recorded:
+            return False, "无窗口结果记录（未决或从未关闭）"
+        for r in recorded:
+            if r.get("outcome") == "生效" and self.standing():
+                return False, self.standing()[0].field_path
+        return True, None
