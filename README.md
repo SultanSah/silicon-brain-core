@@ -24,7 +24,8 @@
 
 ## 五分钟上手
 
-    cd core
+在仓库根目录运行（若解压的是带 `core/` 前缀的发布包，先 `cd core`）：
+
     python3 tests/test_core.py      # 85 项自检
     python3 probe.py                # 13 条对抗性探针（应全部拦住）
     python3 checks/code_checks.py   # 5 项代码层构建期检查
@@ -43,7 +44,7 @@
 
 ## 目录
 
-    core/
+    <仓库根目录>/
       silicon_core/
         __init__.py    记录字段化、哈希链、插件、版本钉住
         judgment.py    类型化判断（Choice/Score/Noul）与固化
