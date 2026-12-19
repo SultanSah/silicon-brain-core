@@ -4,6 +4,7 @@
 
 <div align="center">
 
+[![CI](https://github.com/SultanSah/silicon-brain-core/actions/workflows/ci.yml/badge.svg)](https://github.com/SultanSah/silicon-brain-core/actions/workflows/ci.yml)
 ![license](https://img.shields.io/badge/license-MIT-8b5cf6?style=flat-square)
 ![python](https://img.shields.io/badge/python-3.11%2B-38bdf8?style=flat-square)
 ![deps](https://img.shields.io/badge/%E4%BE%9D%E8%B5%96-%E4%BB%85%E6%A0%87%E5%87%86%E5%BA%93-34d399?style=flat-square)
