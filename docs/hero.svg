@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 400" width="1200" height="400" role="img" aria-label="硅基大脑 · 可执行核心与开源共创宪章">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#090D22"/>
+      <stop offset="55%" stop-color="#1A1B4B"/>
+      <stop offset="100%" stop-color="#34195F"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="76%" cy="26%" r="58%">
+      <stop offset="0%" stop-color="#6D5BFF" stop-opacity="0.60"/>
+      <stop offset="100%" stop-color="#6D5BFF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="chain" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#C4B5FD"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="400" fill="url(#bg)"/>
+  <rect width="1200" height="400" fill="url(#glow)"/>
+  <g stroke="#FFFFFF" stroke-opacity="0.05" stroke-width="1">
+    <path d="M0 80H1200M0 160H1200M0 240H1200M0 320H1200"/>
+    <path d="M120 0V400M280 0V400M440 0V400M600 0V400M760 0V400M920 0V400M1080 0V400"/>
+  </g>
+  <g fill="none" stroke="url(#chain)" stroke-width="2.5" stroke-opacity="0.85">
+    <path d="M700 316 L782 260 L872 282 L962 214 L1062 232 L1146 158"/>
+  </g>
+  <g fill="#0A0F24" stroke="url(#chain)" stroke-width="2.5">
+    <circle cx="700" cy="316" r="7"/>
+    <circle cx="782" cy="260" r="7"/>
+    <circle cx="872" cy="282" r="7"/>
+    <circle cx="962" cy="214" r="7"/>
+    <circle cx="1062" cy="232" r="7"/>
+    <circle cx="1146" cy="158" r="9"/>
+  </g>
+  <circle cx="1146" cy="158" r="18" fill="#A78BFA" fill-opacity="0.18"/>
+  <g font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC','Source Han Sans SC',sans-serif">
+    <text x="72" y="176" font-size="80" font-weight="700" fill="#FFFFFF" letter-spacing="4">硅基大脑</text>
+    <text x="72" y="232" font-size="30" fill="#C7D2FE">可执行核心 · 开源共创宪章</text>
+    <text x="72" y="284" font-size="20" fill="#94A3B8">判据是插件，会话钉住 · 记录字段齐备才写得进去 · 信任边界移出进程</text>
+    <text x="72" y="348" font-size="16" fill="#7C89C9" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">core v1.5 · MIT · Python 3.11 · 仅标准库</text>
+  </g>
+</svg>

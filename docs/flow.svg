@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 580" width="1200" height="580" role="img" aria-label="一次会话的最小循环与公开窗口">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#64748B"/>
+    </marker>
+  </defs>
+  <rect width="1200" height="580" fill="#0F1428"/>
+  <g font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC','Source Han Sans SC',sans-serif">
+    <text x="40" y="52" font-size="26" font-weight="700" fill="#FFFFFF">一次会话的最小循环</text>
+    <text x="40" y="82" font-size="15" fill="#94A3B8">每一步落一条字段齐备的记录；任何一步失败都不写记录</text>
+  </g>
+  <g font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC','Source Han Sans SC',sans-serif" font-size="15" text-anchor="middle">
+    <g>
+      <rect x="40" y="120" width="148" height="112" rx="10" fill="#16203C" stroke="#38BDF8" stroke-width="1.6"/>
+      <text x="114" y="160" fill="#E2E8F0" font-weight="600">判据插件</text>
+      <text x="114" y="184" fill="#94A3B8" font-size="13">选择集 / 留出集</text>
+      <text x="114" y="204" fill="#94A3B8" font-size="13">校准集 · 版本钉住</text>
+    </g>
+    <g>
+      <rect x="202" y="120" width="148" height="112" rx="10" fill="#16203C" stroke="#38BDF8" stroke-width="1.6"/>
+      <text x="276" y="160" fill="#E2E8F0" font-weight="600">类型化判断</text>
+      <text x="276" y="184" fill="#94A3B8" font-size="13">Choice / Score / Noul</text>
+      <text x="276" y="204" fill="#94A3B8" font-size="13">不启动是一等选项</text>
+    </g>
+    <g>
+      <rect x="364" y="120" width="148" height="112" rx="10" fill="#16203C" stroke="#A78BFA" stroke-width="1.6"/>
+      <text x="438" y="160" fill="#E2E8F0" font-weight="600">固化</text>
+      <text x="438" y="184" fill="#94A3B8" font-size="13">阈值此刻确定</text>
+      <text x="438" y="204" fill="#94A3B8" font-size="13">产物带哈希可自校验</text>
+    </g>
+    <g>
+      <rect x="526" y="120" width="148" height="112" rx="10" fill="#16203C" stroke="#F59E0B" stroke-width="1.6"/>
+      <text x="600" y="160" fill="#E2E8F0" font-weight="600">机械闸门</text>
+      <text x="600" y="184" fill="#94A3B8" font-size="13">钩子 fail-closed</text>
+      <text x="600" y="204" fill="#94A3B8" font-size="13">第 5 档禁 A 类动作</text>
+    </g>
+    <g>
+      <rect x="688" y="120" width="148" height="112" rx="10" fill="#16203C" stroke="#34D399" stroke-width="1.6"/>
+      <text x="762" y="160" fill="#E2E8F0" font-weight="600">裁决留痕</text>
+      <text x="762" y="184" fill="#94A3B8" font-size="13">缺字段写不进去</text>
+      <text x="762" y="204" fill="#94A3B8" font-size="13">派生字段不得自报</text>
+    </g>
+    <g>
+      <rect x="850" y="120" width="148" height="112" rx="10" fill="#16203C" stroke="#34D399" stroke-width="1.6"/>
+      <text x="924" y="160" fill="#E2E8F0" font-weight="600">哈希链</text>
+      <text x="924" y="184" fill="#94A3B8" font-size="13">重算内容哈希</text>
+      <text x="924" y="204" fill="#94A3B8" font-size="13">链不上的记录无效</text>
+    </g>
+    <g>
+      <rect x="1012" y="120" width="148" height="112" rx="10" fill="#1B1740" stroke="#C4B5FD" stroke-width="1.8"/>
+      <text x="1086" y="160" fill="#EDE9FE" font-weight="600">锚定</text>
+      <text x="1086" y="184" fill="#A5B4FC" font-size="13">链头 + 长度</text>
+      <text x="1086" y="204" fill="#A5B4FC" font-size="13">写入进程外文件</text>
+    </g>
+  </g>
+  <g stroke="#64748B" stroke-width="1.6" marker-end="url(#arrow)">
+    <path d="M188 176 H200"/>
+    <path d="M350 176 H362"/>
+    <path d="M512 176 H524"/>
+    <path d="M674 176 H686"/>
+    <path d="M836 176 H848"/>
+    <path d="M998 176 H1010"/>
+  </g>
+  <g font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC','Source Han Sans SC',sans-serif">
+    <text x="40" y="306" font-size="22" font-weight="700" fill="#FFFFFF">放宽类变更：公开窗口</text>
+    <text x="40" y="332" font-size="15" fill="#94A3B8">判据是「有无成立的可复算反对」——可数事实，不需要任何人被证明独立</text>
+  </g>
+  <g font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC','Source Han Sans SC',sans-serif" font-size="15" text-anchor="middle">
+    <g><rect x="60" y="356" width="190" height="84" rx="10" fill="#16203C" stroke="#F59E0B" stroke-width="1.6"/><text x="155" y="394" fill="#E2E8F0" font-weight="600">变更入链</text><text x="155" y="418" fill="#94A3B8" font-size="13">字段路径 + 新旧值</text></g>
+    <g><rect x="272" y="356" width="190" height="84" rx="10" fill="#16203C" stroke="#F59E0B" stroke-width="1.6"/><text x="367" y="394" fill="#E2E8F0" font-weight="600">公开窗口</text><text x="367" y="418" fill="#94A3B8" font-size="13">期长由创世下界锚派生</text></g>
+    <g><rect x="484" y="356" width="190" height="84" rx="10" fill="#16203C" stroke="#F59E0B" stroke-width="1.6"/><text x="579" y="394" fill="#E2E8F0" font-weight="600">可复算反对</text><text x="579" y="418" fill="#94A3B8" font-size="13">任何一方可提交</text></g>
+    <g><rect x="696" y="356" width="190" height="84" rx="10" fill="#16203C" stroke="#34D399" stroke-width="1.6"/><text x="791" y="394" fill="#E2E8F0" font-weight="600">自动中止 / 生效</text><text x="791" y="418" fill="#94A3B8" font-size="13">无需任何一方批准</text></g>
+    <g><rect x="908" y="356" width="190" height="84" rx="10" fill="#16203C" stroke="#34D399" stroke-width="1.6"/><text x="1003" y="394" fill="#E2E8F0" font-weight="600">replay 漏检回退</text><text x="1003" y="418" fill="#94A3B8" font-size="13">窗口结果必须入链</text></g>
+  </g>
+  <g stroke="#64748B" stroke-width="1.6" marker-end="url(#arrow)">
+    <path d="M250 398 H270"/>
+    <path d="M462 398 H482"/>
+    <path d="M674 398 H694"/>
+    <path d="M886 398 H906"/>
+  </g>
+  <g font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC','Source Han Sans SC',sans-serif" font-size="14">
+    <circle cx="48" cy="496" r="6" fill="#38BDF8"/><text x="64" y="501" fill="#94A3B8">输入</text>
+    <circle cx="130" cy="496" r="6" fill="#A78BFA"/><text x="146" y="501" fill="#94A3B8">不可变产物</text>
+    <circle cx="256" cy="496" r="6" fill="#F59E0B"/><text x="272" y="501" fill="#94A3B8">闸门与窗口</text>
+    <circle cx="384" cy="496" r="6" fill="#34D399"/><text x="400" y="501" fill="#94A3B8">记录与链</text>
+    <circle cx="500" cy="496" r="6" fill="#C4B5FD"/><text x="516" y="501" fill="#94A3B8">进程外信任</text>
+    <text x="40" y="544" fill="#64748B" font-size="13">紫色一格（锚定）在进程外：签名与锚定让替换与重写变成第三方可检出，不阻止对手动手。</text>
+  </g>
+</svg>

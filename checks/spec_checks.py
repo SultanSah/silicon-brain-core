@@ -146,6 +146,8 @@ def c_references_resolve(text: str, external: str = "") -> None:
         if in_xref_section or any(m in ln for m in ext_markers):
             lines[i] = re.sub(r"(?<![\d.\w])(\d+(?:\s*\.\s*\d+)+)(?![\d.])", "XREF", ln)
     body = re.sub(r"T\d\s+\d+\.\d+", "TSCALE", "\n".join(lines))
+    # URL 里的版本号（徽章、链接）不是条款引用
+    body = re.sub(r"https?://\S+", "URL", body)
     raw_refs = re.findall(r"(?<![\d.\w$])(\d+(?:\s*\.\s*\d+)+)(?![\d.])", body)
     clause_refs = {re.sub(r"\s+", "", x) for x in raw_refs}
     clause_refs = {c for c in clause_refs if not re.match(r"^[01]\.0$", c)}

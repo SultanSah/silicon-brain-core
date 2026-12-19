@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 360" width="1200" height="360" role="img" aria-label="信任边界：进程内防误用，进程外防对手">
+  <rect width="1200" height="360" fill="#0F1428"/>
+  <g font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC','Source Han Sans SC',sans-serif">
+    <rect x="40" y="40" width="520" height="250" rx="14" fill="#16203C" stroke="#38BDF8" stroke-width="1.6"/>
+    <text x="64" y="84" font-size="22" font-weight="700" fill="#E2E8F0">进程内 · 防诚实的误用</text>
+    <text x="64" y="112" font-size="14" fill="#94A3B8">同一信任域内的代码，可能写错，但不主动对抗</text>
+    <g font-size="15" fill="#CBD5E1">
+      <text x="64" y="150">· 安全相关字段一律派生，不得自报</text>
+      <text x="64" y="178">· 封闭枚举无万能档；缺字段写不进去</text>
+      <text x="64" y="206">· 钩子缺失 / 崩溃 / 返回值非法 → fail-closed</text>
+      <text x="64" y="234">· 链校验重算每条内容哈希</text>
+      <text x="64" y="262">· 会话的判据与工具表建立后不可替换</text>
+    </g>
+    <rect x="640" y="40" width="520" height="250" rx="14" fill="#1B1740" stroke="#C4B5FD" stroke-width="1.8"/>
+    <text x="664" y="84" font-size="22" font-weight="700" fill="#EDE9FE">进程外 · 防进程内的对手</text>
+    <text x="664" y="112" font-size="14" fill="#A5B4FC">密钥与锚文件都不在进程里</text>
+    <g font-size="15" fill="#DDD6FE">
+      <text x="664" y="150">· 判据与工具表产物签名，覆盖评分代码</text>
+      <text x="664" y="178">· 链头与长度锚定到只追加文件</text>
+      <text x="664" y="206">· 私钥由维护者持有，第三方可验签</text>
+      <text x="664" y="234">· 未验签的会话在锚记录里写明 signed=false</text>
+      <text x="664" y="262">· 锚文件须由第三方持有副本才不可撤回</text>
+    </g>
+    <path d="M600 40 V290" stroke="#F59E0B" stroke-width="2" stroke-dasharray="6 6"/>
+    <text x="600" y="322" font-size="14" fill="#F59E0B" text-anchor="middle">信任边界</text>
+    <text x="600" y="24" font-size="13" fill="#64748B" text-anchor="middle">Python 没有能力安全：同一进程里持有对象的代码，理论上都能绕过进程内的守卫</text>
+  </g>
+</svg>
