@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: 自检
+        run: python3 tests/test_core.py
+      - name: 对抗性探针
+        run: python3 probe.py
+      - name: 代码层构建期检查
+        run: python3 checks/code_checks.py
+      - name: 字段来源盘点
+        run: python3 checks/field_audit.py
+      - name: 文档层检查
+        run: python3 checks/spec_checks.py CHARTER.md
+      - name: 最小演示
+        run: python3 demo.py
