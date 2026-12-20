@@ -11,7 +11,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import math
 
-from . import CoreError, digest, make_window_record
+from . import CoreError, digest, make_objection_record, make_window_record
 
 __all__ = ["HookResult", "Hooks", "SandboxTier", "PublicWindow", "Objection"]
 
@@ -168,11 +168,44 @@ class PublicWindow:
     closed_at: Optional[float] = None
     outcome: Optional[str] = None
 
+    def _evidence_on_chain(self, o: Objection) -> bool:
+        """证据必须指向账本里真实存在的记录。
+
+        红队 D5：只校验 64 位十六进制形状时，伪造一个哈希就能零成本中止窗口。
+        无账本则无法核验 → 不成立（fail-closed）。
+        """
+        if self.ledger is None:
+            return False
+        return any(r.get("rec_hash") == o.evidence_hash for r in self.ledger.records)
+
+    def _chain_objections(self) -> List[Objection]:
+        """从账本读回本变更的反对。内存列表可被清空，链不会（红队 C9 / B5）。"""
+        out: List[Objection] = []
+        for r in self.ledger.of_kind("反对"):
+            if r.get("change_hash") != self.change_hash:
+                continue
+            out.append(Objection(field_path=r["field_path"], change_hash=r["change_hash"],
+                                 objector=r["objector"], evidence_ref=r["evidence_ref"],
+                                 evidence_hash=r["evidence_hash"]))
+        return out
+
+    def _all_objections(self) -> List[Objection]:
+        """有账本以链为准；无账本才退回内存列表。"""
+        return self._chain_objections() if self.ledger is not None else self.objections
+
     def submit(self, obj: Objection) -> bool:
-        """提交反对。字段不全者不予受理但须记录。"""
-        self.objections.append(obj)
-        # 成立 = 结构齐备 ∧ 证据形如哈希 ∧ 归属本变更 ∧ 字段路径 ∈ 本变更字段集合
+        """提交反对。**即入链**；字段不全者不予受理但须留痕。"""
+        if self.ledger is not None:
+            self.ledger.append(make_objection_record(
+                change_hash=obj.change_hash, field_path=obj.field_path,
+                objector=obj.objector, evidence_ref=obj.evidence_ref,
+                evidence_hash=obj.evidence_hash if isinstance(obj.evidence_hash, str) else "",
+            ))
+        else:
+            self.objections.append(obj)
+        # 成立 = 结构齐备 ∧ 证据形如哈希 ∧ **证据在链上** ∧ 归属本变更 ∧ 字段路径 ∈ 变更字段集合
         return (obj.is_wellformed() and obj.has_evidence()
+                and self._evidence_on_chain(obj)
                 and obj.change_hash == self.change_hash
                 and obj.field_path in self.change_fields)
 
@@ -180,9 +213,10 @@ class PublicWindow:
         return o.change_hash == self.change_hash
 
     def standing(self) -> List[Objection]:
-        """成立的反对。"""
-        return [o for o in self.objections
+        """成立的反对。以链上反对记录为准（内存列表可被清空）。"""
+        return [o for o in self._all_objections()
                 if self._belongs(o) and o.is_wellformed() and o.has_evidence()
+                and self._evidence_on_chain(o)
                 and o.field_path in self.change_fields]
 
     def close(self, now: float) -> str:

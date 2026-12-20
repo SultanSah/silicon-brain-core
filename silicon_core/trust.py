@@ -119,7 +119,15 @@ class TrustRoot:
             self.pubkey_fp = hashlib.sha256(fh.read()).hexdigest()
 
     def check(self, criterion: Any, tools: Any) -> None:
-        """实时判据与工具表必须与签名产物逐字一致。"""
+        """实时判据与工具表必须与签名产物逐字一致。
+
+        **每步重新验签**：`artifact` 与 `sig` 是普通属性，构造后可能被改
+        （红队 A7）；只比对不验签，等于把签名降级成哈希可见。
+        代价是每步一次 openssl 子进程。
+        """
+        if not verify_signature(canonical(self.artifact).encode("utf-8"),
+                                self.sig_b64, self.pubkey):
+            raise TrustError("判据产物签名校验失败（产物或签名被篡改）")
         if canonical(session_artifact(criterion, tools)) != canonical(self.artifact):
             raise TrustError("判据载荷或工具表与签名产物不一致"
                              "（判据被替换，或阈值、风险声明已变）")
@@ -214,6 +222,9 @@ class AnchorLog:
         bad = self._broken(entries, ledger.genesis)
         if bad is not None:
             return False, bad
+        # 同一锚文件里不得出现多个公钥指纹——换密钥必须重新创世（红队 A8）
+        if len({e.get("pubkey_fp") for e in entries}) > 1:
+            return False, "锚文件内出现多个公钥指纹（密钥被替换）"
         # 锚与链都要完好：只查锚会漏掉账本自身的篡改（红队 A12）
         chain_ok, where = ledger.verify()
         if not chain_ok:

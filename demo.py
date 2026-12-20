@@ -11,7 +11,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from silicon_core import (Ledger, PluginRegistry, ToolDecl,  # noqa: E402
-                          ToolRegistry)
+                          ToolRegistry, make_record)
 from silicon_core.criterion import CriterionPlugin, EvalCounters, EvalSet  # noqa: E402
 from silicon_core.governance import Hooks, HookResult, SandboxTier  # noqa: E402
 from silicon_core.judgment import Choice, Noul, Score  # noqa: E402
@@ -107,7 +107,8 @@ def main() -> int:
     # ---- 6. 尝试把留出集得分用于候选比较 → 应被拒绝 ----
     print("\n[7] 尝试把留出集得分用于候选比较（应被写入层拒绝）")
     try:
-        sess.record(turn=9, step=1, question_type="Choice", question_id="q",
+        make_record(authority=sess.authority, turn=9, step=1,
+                    question_type="Choice", question_id="q",
                     choice="甲", action="比较候选", tool="read", duration=0.0,
                     cost=0.0, gate_allowed=True,
                     eval_set_id=crit.holdout.set_id, score=0.9,

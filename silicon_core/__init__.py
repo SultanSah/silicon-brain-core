@@ -20,9 +20,10 @@ __all__ = [
     "canonical", "digest", "CoreError", "FieldMissing", "FieldNotDerived",
     "EnumViolation", "PinViolation", "SetNotRegistered", "ToolNotDeclared",
     "STEP_KINDS", "QUESTION_TYPES", "EVAL_ROLES", "PLUGIN_KINDS", "TOOL_RISKS",
-    "RECORD_FIELDS", "COMPARISON_FIELDS", "WINDOW_FIELDS",
+    "RECORD_FIELDS", "COMPARISON_FIELDS", "WINDOW_FIELDS", "OBJECTION_FIELDS",
     "ToolDecl", "ToolRegistry",
-    "make_record", "make_comparison_record", "make_window_record", "Authority",
+    "make_record", "make_comparison_record", "make_window_record",
+    "make_objection_record", "Authority",
     "Ledger", "Plugin", "PluginRegistry", "Pin",
 ]
 
@@ -167,6 +168,11 @@ WINDOW_FIELDS = (
     "standing_count", "outcome",
 )
 
+#: 反对记录必填字段。**反对即入链**——内存里的反对列表可被清空（红队 C9 / B5）。
+OBJECTION_FIELDS = (
+    "change_hash", "field_path", "objector", "evidence_ref", "evidence_hash",
+)
+
 #: 派生字段——外部赋值即拒绝。
 _DERIVED = frozenset({"eval_set_role", "is_risky", "status"})
 
@@ -258,8 +264,12 @@ def make_record(*, authority: "Authority",
     # 不是 action 名字——红队证明把 action 名写成「不启动」即可跳过工具声明。
     # 未通过/弃权的判断走 gate_allowed=False，没有动作被执行，因此不需要工具；
     # v1.3 用 choice!="不启动" 一刀切，让 Noul/未达阈值路径直接崩溃且不写记录（C-2）。
-    if rec["tool"] is None and gate_allowed and rec["choice"] != "不启动":
-        raise ToolNotDeclared("声称完成的判断必须声明工具，否则无法判定风险")
+    if rec["tool"] is None and gate_allowed:
+        # 「不启动」必须结论与动作名一致——否则任意动作名都能写出一条
+        # 免工具声明的「完成」记录（红队 B3 / B-6c）。
+        if rec["choice"] != "不启动" or rec["action"] != "不启动":
+            raise ToolNotDeclared("声称完成的判断必须声明工具；"
+                                  "「不启动」要求结论与动作名一致")
 
     # --- eval_set_role 派生 + 集合身份强制 ---
     sid = rec["eval_set_id"]
@@ -355,6 +365,20 @@ def make_window_record(**kw: Any) -> Dict[str, Any]:
     return rec
 
 
+def make_objection_record(**kw: Any) -> Dict[str, Any]:
+    """构造一条反对记录。字段齐备才写得进去；无证据的反对也须留痕。
+
+    **是否成立不由本函数判定**——成立需要证据形如哈希、指向账本里真实存在的
+    记录、归属本变更、字段路径 ∈ 本变更字段集合，由公开窗口判定。
+    """
+    _check_supplied(kw, OBJECTION_FIELDS)
+    rec = dict(kw)
+    if not isinstance(rec["evidence_hash"], str):
+        raise EnumViolation("evidence_hash 必须是字符串（无证据的反对也要留痕）")
+    rec["rec_hash"] = digest({k: v for k, v in rec.items() if k != "rec_hash"})
+    return rec
+
+
 # ---------------------------------------------------------------- 哈希链
 
 @dataclass
@@ -373,7 +397,7 @@ class Ledger:
 
     #: 三类记录的封闭字段集。append 入口必须精确匹配其一。
     _KINDS = (("留痕", RECORD_FIELDS), ("候选比较", COMPARISON_FIELDS),
-              ("窗口", WINDOW_FIELDS))
+              ("窗口", WINDOW_FIELDS), ("反对", OBJECTION_FIELDS))
 
     def append(self, record: Dict[str, Any]) -> str:
         if "rec_hash" not in record:
@@ -420,7 +444,7 @@ class Ledger:
     def of_kind(self, kind: str) -> List[Dict[str, Any]]:
         """按记录种类筛选。种类由字段集区分，不靠额外标记字段。"""
         fields = {"留痕": RECORD_FIELDS, "候选比较": COMPARISON_FIELDS,
-                  "窗口": WINDOW_FIELDS}[kind]
+                  "窗口": WINDOW_FIELDS, "反对": OBJECTION_FIELDS}[kind]
         return [r for r in self.records
                 if {k for k in r if k not in self._CHAIN_KEYS} == set(fields)]
 

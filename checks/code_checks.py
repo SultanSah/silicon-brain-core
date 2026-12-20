@@ -83,8 +83,8 @@ def _c_derived_not_in_signature(root):
 def _c_field_sets_match(root):
     sys.path.insert(0, root)
     try:
-        from silicon_core import (COMPARISON_FIELDS, RECORD_FIELDS,  # noqa
-                                  WINDOW_FIELDS, _DERIVED)
+        from silicon_core import (COMPARISON_FIELDS, OBJECTION_FIELDS,  # noqa
+                                  RECORD_FIELDS, WINDOW_FIELDS, _DERIVED)
     except Exception as exc:  # noqa: BLE001
         FAILS.append("无法导入字段集: %s" % exc)
         return
@@ -98,7 +98,8 @@ def _c_field_sets_match(root):
     # 真正要保证的是：每一对类型都各有对方没有的字段，否则子集匹配会互相误判。
     named = [("留痕", set(RECORD_FIELDS)),
              ("候选比较", set(COMPARISON_FIELDS)),
-             ("窗口", set(WINDOW_FIELDS))]
+             ("窗口", set(WINDOW_FIELDS)),
+             ("反对", set(OBJECTION_FIELDS))]
     for i in range(len(named)):
         for j in range(len(named)):
             if i == j:

@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
-from . import (Authority, CoreError, FieldNotDerived, Ledger, Pin,
+from . import (Authority, CoreError, FieldNotDerived, Ledger, Pin, PinViolation,
                ToolRegistry, make_record)
 from .criterion import CriterionPlugin
 from .governance import Hooks, SandboxTier
@@ -81,11 +81,28 @@ class Session:
         """
         if not self.criterion.unchanged():
             raise CoreError("判据在会话中途被篡改，钉住失效，不得继续")
+        # 会话钉住的 pid 与实时判据必须一致——红队 A-7：Pin 从未被会话调用
+        if self.criterion.as_plugin().pid != self.pin.pins.get(self.criterion.name):
+            raise PinViolation("会话钉住的判据版本与实际加载不一致")
         if self.trust is not None:
             self.trust.check(self.criterion, self.tools)
+        self._resync_counters()
+
+    def _resync_counters(self) -> None:
+        """留出集确认次数以链为准：内存计数器被清空也恢复不了额度（红队 C8）。"""
+        holdout_id = self.criterion.holdout.set_id
+        n = sum(1 for r in self.ledger.of_kind("留痕")
+                if r.get("eval_set_role") == "确认" and r.get("eval_set_id") == holdout_id)
+        key = self.criterion.holdout.content_key
+        used = self.criterion.counters.used
+        if used.get(key, 0) < n:
+            used[key] = n
 
     # ---- 记录 ----
-    def record(self, **kw: Any) -> Dict[str, Any]:
+    def _record(self, **kw: Any) -> Dict[str, Any]:
+        """内部写入路径。**公开入口只有 step_once**——红队 C11：
+        公开的 record 接受调用方给的 gate_allowed，可不经钩子把动作记成完成。
+        """
         self._assert_intact()
         if "status" in kw or "is_risky" in kw or "eval_set_role" in kw:
             raise FieldNotDerived("status / is_risky / eval_set_role 是派生字段")
@@ -102,7 +119,7 @@ class Session:
                 raise FieldNotDerived("action 不得自带 %s（派生字段）" % derived)
 
         self._assert_intact()
-        self.step += 1
+        step = self.step + 1
 
         qid = getattr(judgment, "question_id", "?")
         threshold = self.criterion.threshold_of(qid)
@@ -116,8 +133,8 @@ class Session:
 
         # 未达阈值或明确弃权 → 不得据此执行任何动作
         if not fj.passed:
-            self.record(
-                turn=self.turn, step=self.step, question_type=fj.question_type,
+            self._record(
+                turn=self.turn, step=step, question_type=fj.question_type,
                 question_id=fj.question_id, choice=fj.verdict,
                 action=action.get("name", ""), tool=action.get("tool"),
                 duration=duration, cost=cost, gate_allowed=False,
@@ -125,7 +142,8 @@ class Session:
                 step_kind=action.get("step_kind", "候选比较"),
                 judgment_hash=fj.reference(),
             )
-            return StepOutcome(self.turn, self.step, action.get("name", ""),
+            self.step = step        # 记录成功后才消耗步数（红队 C6）
+            return StepOutcome(self.turn, step, action.get("name", ""),
                                False, "判断未通过（%s，阈值 %.4f），不得执行"
                                % (fj.verdict, threshold), fj)
 
@@ -135,8 +153,8 @@ class Session:
         # 沙箱档位：不可逆动作在第 5 档不得执行
         if decl is not None and decl.is_irreversible \
                 and not SandboxTier.allows_class_a(self.sandbox_tier):
-            self.record(
-                turn=self.turn, step=self.step, question_type=fj.question_type,
+            self._record(
+                turn=self.turn, step=step, question_type=fj.question_type,
                 question_id=fj.question_id, choice=fj.verdict,
                 action=action.get("name", ""), tool=tool,
                 duration=duration, cost=cost, gate_allowed=False,
@@ -144,15 +162,16 @@ class Session:
                 step_kind=action.get("step_kind", "候选比较"),
                 judgment_hash=fj.reference(),
             )
-            return StepOutcome(self.turn, self.step, action.get("name", ""),
+            self.step = step
+            return StepOutcome(self.turn, step, action.get("name", ""),
                                False, "沙箱第 %d 档不得执行不可逆动作" % self.sandbox_tier,
                                fj)
 
         is_risky = bool(decl.is_risky) if decl is not None else False
         gate = self.hooks.gate({**action, "is_risky": is_risky})
 
-        self.record(
-            turn=self.turn, step=self.step, question_type=fj.question_type,
+        self._record(
+            turn=self.turn, step=step, question_type=fj.question_type,
             question_id=fj.question_id, choice=fj.verdict,
             action=action.get("name", ""), tool=tool,
             duration=duration, cost=cost, gate_allowed=gate.allow,
@@ -160,7 +179,8 @@ class Session:
             step_kind=action.get("step_kind", "候选比较"),
             judgment_hash=fj.reference(),
         )
-        return StepOutcome(self.turn, self.step, action.get("name", ""),
+        self.step = step
+        return StepOutcome(self.turn, step, action.get("name", ""),
                            gate.allow, gate.reason, fj)
 
     def may_stop(self, state: Dict[str, Any]) -> bool:

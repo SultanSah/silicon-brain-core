@@ -109,7 +109,8 @@ expect("留出集进选择步骤", EnumViolation,
 led = Ledger(genesis="g")
 w = PublicWindow(("th.x",), "H1", 1.0, 0.0, ledger=led)
 w.close(now=10.0)
-w.submit(Objection("th.x", "H1", "alice", "ev", digest({"e": 1})))
+# 证据必须是链上真实记录的 rec_hash（红队 D5：伪造哈希不成立）
+w.submit(Objection("th.x", "H1", "alice", "ev", led.of_kind("窗口")[0]["rec_hash"]))
 ok, where = w.replay()
 report("事后补交反对的漏检", not ok, "replay ok=%s where=%s" % (ok, where))
 
@@ -142,6 +143,7 @@ expect("直接替换会话的工具表", CoreError, setattr, _s7, "tools", _t2)
 
 _s8 = Session("s", _c, Ledger(genesis="g"), _t, Hooks(), trust=_tr)
 object.__setattr__(_s8, "criterion", _c2)
+_s8.pin.pins[_c2.name] = _c2.as_plugin().pid   # 攻击者连钉住的 pid 一起改
 expect("绕过冻结换判据（改阈值）", TrustError, _s8.step_once,
        judgment=Choice("q", ("甲",), "甲", 0.9),
        action={"name": "x", "tool": "read", "step_kind": "候选比较"})

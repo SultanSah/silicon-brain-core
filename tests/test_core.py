@@ -506,25 +506,37 @@ def _t():
 
 # ================================================================ 公开窗口
 
+
+def _ev_ledger():
+    """带一条记录的账本——反对的证据必须是链上某条记录的 rec_hash（红队 D5）。"""
+    led = Ledger(genesis="g")
+    rec = _mk()
+    led.append(rec)
+    return led, rec["rec_hash"]
+
+
 @check("成立反对 → 自动中止")
 def _t():
-    w = PublicWindow(("th.x",), "h", 1.0, 0.0)
-    assert w.submit(Objection("th.x", "h", "alice", "ev", digest({"e": 1}))) is True
+    led, ev = _ev_ledger()
+    w = PublicWindow(("th.x",), "h", 1.0, 0.0, ledger=led)
+    assert w.submit(Objection("th.x", "h", "alice", "ev", ev)) is True
     assert w.close(now=10.0) == "中止"
 
 
-@check("结构不全的反对 → 不予受理但须记录，不冻结")
+@check("结构不全的反对 → 不予受理但须入链留痕，不冻结")
 def _t():
-    w = PublicWindow(("th.x",), "h", 1.0, 0.0)
-    assert w.submit(Objection("", "h", "alice", "ev", digest({"e": 1}))) is False
-    assert len(w.objections) == 1, "不予受理的反对也必须留痕"
+    led, ev = _ev_ledger()
+    w = PublicWindow(("th.x",), "h", 1.0, 0.0, ledger=led)
+    assert w.submit(Objection("", "h", "alice", "ev", ev)) is False
+    assert len(led.of_kind("反对")) == 1, "不予受理的反对也必须入链留痕"
     assert w.close(now=10.0) == "生效", "结构不全的反对不应冻结窗口"
 
 
 @check("字段路径不在变更集合内 → 不成立")
 def _t():
-    w = PublicWindow(("th.x",), "h", 1.0, 0.0)
-    assert w.submit(Objection("th.y", "h", "alice", "ev", digest({"e": 1}))) is False
+    led, ev = _ev_ledger()
+    w = PublicWindow(("th.x",), "h", 1.0, 0.0, ledger=led)
+    assert w.submit(Objection("th.y", "h", "alice", "ev", ev)) is False
     assert w.close(now=10.0) == "生效"
 
 
@@ -551,8 +563,8 @@ def _t():
     w = PublicWindow(("th.x",), "H1", 1.0, 0.0, ledger=led)
     assert w.close(now=10.0) == "生效"
     assert len(led.of_kind("窗口")) == 1, "窗口结果未入链"
-    # 事后出现成立反对 → replay 必须检出
-    w.submit(Objection("th.x", "H1", "alice", "ev", digest({"e": 1})))
+    # 事后出现成立反对（证据指向链上真实记录）→ replay 必须检出
+    w.submit(Objection("th.x", "H1", "alice", "ev", led.of_kind("窗口")[0]["rec_hash"]))
     ok, where = w.replay()
     assert ok is False and where == "th.x", (ok, where)
 
@@ -825,6 +837,8 @@ def _t():
         counters=EvalCounters(limit=c.counters.limit),
     ))
     assert s.criterion.unchanged() is True, "前提：自指校验对换对象无能为力"
+    # 攻击者连会话钉住的 pid 一起改掉，绕过钉住复核
+    s.pin.pins[s.criterion.name] = s.criterion.as_plugin().pid
     try:
         s.step_once(judgment=Choice("q", ("甲",), "甲", 0.9),
                     action={"name": "x", "tool": "read", "step_kind": "候选比较"})
@@ -886,7 +900,7 @@ def _t():
     s = Session("s", c, Ledger(genesis="g"), _tools(), Hooks())
     c.thresholds["q"] = 0.0
     try:
-        s.record(gate_allowed=True, **_rec())
+        s._record(gate_allowed=True, **_rec())
     except CoreError:
         return
     raise AssertionError("判据被改后 record 仍然写入")
@@ -1072,6 +1086,118 @@ def _t():
     except EnumViolation:
         return
     raise AssertionError("standing_count=-1 被接受")
+
+# ================================================================ 第七轮红队：结构性修复
+
+@check("【红队 A-7】会话每步复核钉住的判据 pid（重写自指指纹也拦得住）")
+def _t():
+    c = _crit()
+    s = Session("s", c, Ledger(genesis="g"), _tools(), Hooks())
+    c.thresholds["q"] = 0.99
+    c._pid_at_creation = c.as_plugin().pid      # 重写自指指纹，绕过 unchanged()
+    try:
+        s.step_once(judgment=Choice("q", ("甲",), "甲", 0.9),
+                    action={"name": "x", "tool": "read", "step_kind": "候选比较"})
+    except PinViolation:
+        return
+    raise AssertionError("改阈值并重写自指指纹后仍被放行")
+
+
+@check("【红队 C8】留出集计数以链为准，清空内存计数器无效")
+def _t():
+    c = _crit(limit=1)
+    s = Session("s", c, Ledger(genesis="g"), _tools(), Hooks())
+    s.step_once(judgment=Choice("q", ("甲",), "甲", 0.9),
+                action={"name": "x", "tool": "read", "eval_set_id": c.holdout.set_id,
+                        "score": 0.9, "step_kind": "一次性确认"})
+    c.counters.used.clear()          # 攻击者清空内存计数器
+    try:
+        s.step_once(judgment=Choice("q", ("甲",), "甲", 0.9),
+                    action={"name": "x", "tool": "read", "eval_set_id": c.holdout.set_id,
+                            "score": 0.9, "step_kind": "一次性确认"})
+    except CoreError:
+        return
+    raise AssertionError("清空计数器后仍能再次确认留出集")
+
+
+@check("【红队 B3】不启动必须结论与动作名一致，否则不得记为完成")
+def _t():
+    s = Session("s", _crit(), Ledger(genesis="g"), _tools(), Hooks())
+    try:
+        s.step_once(judgment=Choice("q", ("做", "不启动"), "不启动", 0.9),
+                    action={"name": "删除", "tool": None, "step_kind": "候选比较"})
+    except ToolNotDeclared:
+        return
+    raise AssertionError("动作名与结论不一致的不启动被记为完成")
+
+
+@check("不启动（结论与动作名一致）仍可记录为完成")
+def _t():
+    s = Session("s", _crit(), Ledger(genesis="g"), _tools(), Hooks())
+    out = s.step_once(judgment=Choice("q", ("做", "不启动"), "不启动", 0.9),
+                      action={"name": "不启动", "tool": None, "step_kind": "候选比较"})
+    assert out.allowed is True
+    assert s.ledger.records[-1]["status"] == "完成" and s.ledger.records[-1]["tool"] is None
+
+
+@check("【红队 A7】信任根每步重新验签：产物被篡改即拒绝")
+def _t():
+    c = _crit()
+    tools = _tools()
+    tr = _trust(c, tools)
+    s = Session("s", c, Ledger(genesis="g"), tools, Hooks(), trust=tr)
+    tr.artifact["criterion"]["payload"]["thresholds"]["q"] = 0.0    # 篡改产物
+    try:
+        s.step_once(judgment=Choice("q", ("甲",), "甲", 0.9),
+                    action={"name": "x", "tool": "read", "step_kind": "候选比较"})
+    except TrustError:
+        return
+    raise AssertionError("产物被篡改后仍通过每步校验")
+
+
+@check("【红队 A8】同一锚文件内不得出现多个公钥指纹")
+def _t():
+    led = Ledger(genesis="g")
+    log = AnchorLog(os.path.join(_KEYDIR, "a8.jsonl"))
+    log.append(led, session_id="s", criterion_pid="p", signed=True, pubkey_fp="fp-A")
+    log.append(led, session_id="s", criterion_pid="p", signed=True, pubkey_fp="fp-B")
+    ok, why = log.verify(led)
+    assert ok is False and "公钥指纹" in why, (ok, why)
+
+
+@check("【红队 C9/B5】反对即入链：清空内存列表无效，重建对象也能检出")
+def _t():
+    led, ev = _ev_ledger()
+    w = PublicWindow(("th.x",), "H1", 1.0, 0.0, ledger=led)
+    assert w.submit(Objection("th.x", "H1", "alice", "ev", ev)) is True
+    w.objections.clear()                      # 攻击者清空内存列表
+    assert len(w.standing()) == 1, "反对已入链，清空内存列表无效"
+    w2 = PublicWindow(("th.x",), "H1", 1.0, 0.0, ledger=led)
+    assert len(w2.standing()) == 1, "重建窗口对象也应从链上检出反对"
+
+
+@check("【红队 D5】证据哈希不在链上 → 反对不成立")
+def _t():
+    led, _ev = _ev_ledger()
+    w = PublicWindow(("th.x",), "H1", 1.0, 0.0, ledger=led)
+    assert w.submit(Objection("th.x", "H1", "alice", "ev", "a" * 64)) is False
+    assert w.close(now=10.0) == "生效"
+
+
+@check("【红队 C11】会话没有公开的 record 入口（写入只能走 step_once）")
+def _t():
+    assert not hasattr(Session, "record"), "公开 record 会让调用方自报闸门结论"
+
+
+@check("【红队 C6】构记录失败不消耗步数")
+def _t():
+    s = Session("s", _crit(), Ledger(genesis="g"), _tools(), Hooks())
+    try:
+        s.step_once(judgment=Choice("q", ("甲",), "甲", 0.9),
+                    action={"name": "x", "tool": "没声明的工具", "step_kind": "候选比较"})
+    except ToolNotDeclared:
+        pass
+    assert s.step == 0, s.step
 
 # ================================================================ 汇总
 
