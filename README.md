@@ -8,7 +8,7 @@
 ![license](https://img.shields.io/badge/license-MIT-8b5cf6?style=flat-square)
 ![python](https://img.shields.io/badge/python-3.11%2B-38bdf8?style=flat-square)
 ![deps](https://img.shields.io/badge/%E4%BE%9D%E8%B5%96-%E4%BB%85%E6%A0%87%E5%87%86%E5%BA%93-34d399?style=flat-square)
-![tests](https://img.shields.io/badge/%E8%87%AA%E6%A3%80-85%20%E9%A1%B9%E9%80%9A%E8%BF%87-34d399?style=flat-square)
+![tests](https://img.shields.io/badge/%E8%87%AA%E6%A3%80-93%20%E9%A1%B9%E9%80%9A%E8%BF%87-34d399?style=flat-square)
 ![probes](https://img.shields.io/badge/%E5%AF%B9%E6%8A%97%E6%8E%A2%E9%92%88-13/13%20%E6%8B%A6%E4%BD%8F-34d399?style=flat-square)
 ![redteam](https://img.shields.io/badge/%E7%BA%A2%E9%98%9F-7%20%E8%BD%AE%E5%85%A8%20FAIL-f59e0b?style=flat-square)
 
@@ -31,7 +31,7 @@
 
 | 文档 | 回答的问题 | 规模 |
 |---|---|---|
-| **core/** | 能不能跑？ | 85 项自检 + 13 条对抗性探针全通过 |
+| **core/** | 能不能跑？ | 93 项自检 + 13 条对抗性探针全通过 |
 | **CHARTER.md** | 哪六条不可动？ | 6 条 |
 | **THREAT_MODEL.md** | 实际守住了什么、没守住什么？ | 诚实清单 |
 | **checks/** | 漂移怎么拦？ | 9 项构建期检查 |
@@ -78,7 +78,7 @@
 ## 五分钟上手
 
 ```bash
-python3 tests/test_core.py          # 85 项自检
+python3 tests/test_core.py          # 93 项自检
 python3 probe.py                    # 13 条对抗性探针（应全部拦住）
 python3 checks/code_checks.py       # 5 项代码层构建期检查
 python3 checks/field_audit.py       # 字段来源盘点
@@ -92,7 +92,7 @@ python3 demo.py                     # 最小可运行演示
 
 | 周 | 交付 | 验收 |
 |---|---|---|
-| 1 | 跑通 core，85 项自检全绿 | 演示能跑完 6 步 |
+| 1 | 跑通 core，93 项自检全绿 | 演示能跑完 6 步 |
 | 2–3 | 判据插件 v0：三个真实集合 | 不相交、含至少一项当前能力无法通过的题 |
 | 4–5 | 钩子接入真实工具；沙箱档位判定 | 高风险动作全部 fail-closed |
 | 6–8 | 类型化判断接入真实模型 | 裁决链只引用哈希 |
@@ -107,7 +107,7 @@ python3 demo.py                     # 最小可运行演示
 
 | 检查 | 命令 | 它拦什么 |
 |---|---|---|
-| 自检 85 项 | `tests/test_core.py` | 每条硬约束一个**能失败**的测试 |
+| 自检 93 项 | `tests/test_core.py` | 每条硬约束一个**能失败**的测试 |
 | 对抗性探针 13 条 | `probe.py` | 断言**具体异常类**；假阳性与得逞都算失败 |
 | 代码层检查 5 项 | `checks/code_checks.py` | 枚举单源、派生字段不入签名、字段集自洽、枚举引用常量、沙箱档位单点 |
 | 字段来源盘点 | `checks/field_audit.py` | 新字段必须登记来源（自报／派生／常量） |
@@ -139,7 +139,7 @@ python3 demo.py                     # 最小可运行演示
 > **本核心防的是诚实的误用，不是进程内的对手。**
 > 凡是在同一个 Python 进程里持有对象的代码，理论上都能绕过进程内的守卫——这是语言层面的天花板，不是代码疏漏。
 
-- **85 项自检 + 13 条探针是自检，不是完整测试套件**：覆盖的是硬约束，不是全部行为。
+- **93 项自检 + 13 条探针是自检，不是完整测试套件**：覆盖的是硬约束，不是全部行为。
 - **内部哈希链防不了内部重写**：链的作用是让重写必须重算全链，从而被外部锚定比对发现。
 - **钩子与沙箱不隔离任意插件代码**：插件以受信任的进程内代码运行。
 - **公开窗口不能保证有人真的在看**：它只保证若有人看并提出可复算证据，变更会被中止。
@@ -160,7 +160,8 @@ python3 demo.py                     # 最小可运行演示
 | 4–5 | 核心 v1.2 | **FAIL** |
 | 6 | 核心 v1.3 冻结快照 | **FAIL**：16 项新增缺陷；8 处声称已修中 3 处已修、3 处只修一半、2 处未修 |
 | 7 | 核心 v1.5 冻结快照 | **FAIL**：36 条攻击 34 条成立；签名层被五种方式绕过 |
-| — | v1.6（本版） | 签名层按第七轮结论收缩：只签载荷与工具表字段，不覆盖评分代码 |
+| — | v1.6 | 签名层按第七轮结论收缩：只签载荷与工具表字段，不覆盖评分代码 |
+| — | v1.7（本版） | 修掉第七轮指出的八处「既有校验不严」，未新增守卫 |
 
 七轮全 FAIL，失败模式相同：**每修一处就制造一处新洞**。已修的四层是「字段自报 → 派生依据被替换 → 内容本身可变 → 链的承诺范围过窄」，第五层「守卫所依赖的状态本身可改」是语言天花板，第七轮又加一层：**源码摘要是评分行为的不可靠代理，签名层因此不成立**。
 
@@ -178,7 +179,7 @@ silicon_core/
   governance.py  机械钩子、沙箱谱系、公开窗口
   session.py     会话与最小循环
   trust.py       进程外信任：产物签名、链头与长度锚定
-tests/test_core.py       85 项自检
+tests/test_core.py       93 项自检
 probe.py                 13 条对抗性探针
 checks/                  代码层、文档层、字段来源盘点
 demo.py                  最小可运行演示

@@ -60,6 +60,12 @@ class Session:
             raise CoreError("会话的 %s 建立后不可替换" % name)
         object.__setattr__(self, name, value)
 
+    def __delattr__(self, name: str) -> None:
+        # 红队 B1：del 之后名字不在 __dict__，再赋值会被当成首次构造
+        if name in self._FROZEN:
+            raise CoreError("会话的 %s 不可删除" % name)
+        object.__delattr__(self, name)
+
     def __post_init__(self) -> None:
         self.pin = Pin(session_id=self.session_id)
         self.pin.pin(self.criterion.as_plugin())

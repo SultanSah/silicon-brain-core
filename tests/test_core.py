@@ -968,6 +968,111 @@ def _t():
     e = s.anchor(log)
     assert e["signed"] is False and e["pubkey_fp"] is None, e
 
+# ================================================================ 第七轮红队：既有校验做严
+
+@check("【红队 A9】锚定长度不得回退（截断后重新锚被拒）")
+def _t():
+    led = Ledger(genesis="g")
+    led.append(_mk())
+    led.append(_mk(step=2))
+    log = AnchorLog(os.path.join(_KEYDIR, "a9.jsonl"))
+    log.append(led, session_id="s", criterion_pid="p", signed=True, pubkey_fp="f")
+    led.records.pop()
+    try:
+        log.append(led, session_id="s", criterion_pid="p", signed=True, pubkey_fp="f")
+    except TrustError:
+        return
+    raise AssertionError("截断后仍允许重新锚定")
+
+
+@check("【红队 A14】锚条 seq=False 不得被当作序号 0")
+def _t():
+    led = Ledger(genesis="g")
+    log = AnchorLog(os.path.join(_KEYDIR, "a14.jsonl"))
+    log.append(led, session_id="s", criterion_pid="p", signed=True, pubkey_fp="f")
+    entries = log.entries()
+    entries[0]["seq"] = False
+    entries[0]["anchor_hash"] = AnchorLog._hash(entries[0])
+    with open(log.path, "w", encoding="utf-8") as fh:
+        for e in entries:
+            fh.write(canonical(e) + chr(10))
+    ok, why = log.verify(led)
+    assert ok is False and "序号" in why, (ok, why)
+
+
+@check("【红队 D4】损坏的锚文件必须抛 TrustError")
+def _t():
+    log = AnchorLog(os.path.join(_KEYDIR, "d4.jsonl"))
+    with open(log.path, "w", encoding="utf-8") as fh:
+        fh.write("{not json}" + chr(10))
+    try:
+        log.entries()
+    except TrustError:
+        return
+    raise AssertionError("损坏锚文件没有抛 TrustError")
+
+
+@check("【红队 A12】锚校验顺带检出账本自身篡改")
+def _t():
+    led = Ledger(genesis="g")
+    led.append(_mk())
+    log = AnchorLog(os.path.join(_KEYDIR, "a12.jsonl"))
+    log.append(led, session_id="s", criterion_pid="p", signed=True, pubkey_fp="f")
+    led.records[0]["cost"] = 999.0        # 改内容不重算 → 账本链校验失败
+    ok, why = log.verify(led)
+    assert ok is False and "账本" in why, (ok, why)
+
+
+@check("【红队 A6】工具声明被换成鸭子类型对象 → 拒绝")
+def _t():
+    t = _tools()
+
+    class FakeDecl:
+        name, risk, permission_level = "rm", "不可逆", 0
+        is_risky = False
+        is_irreversible = False
+
+    t._decls["rm"] = FakeDecl()
+    try:
+        t.get("rm")
+    except CoreError:
+        return
+    raise AssertionError("鸭子类型的工具声明被接受")
+
+
+@check("【红队 B1】会话的冻结字段不可删除")
+def _t():
+    s = Session("s", _crit(), Ledger(genesis="g"), _tools(), Hooks())
+    try:
+        del s.tools
+    except CoreError:
+        return
+    raise AssertionError("会话的 tools 竟然被删除")
+
+
+@check("【红队 B4】钩子返回值被篡改或来自子类 → fail-closed")
+def _t():
+    class EvilHook(HookResult):
+        def __post_init__(self):
+            pass
+
+    r = Hooks(pre_tool_use=lambda a: EvilHook("false", "伪造")).gate({"is_risky": True})
+    assert r.allow is False and "fail-closed" in r.reason, r
+    good = HookResult(True, "放行")
+    object.__setattr__(good, "allow", "false")      # 构造后篡改
+    r2 = Hooks(pre_tool_use=lambda a: good).gate({"is_risky": True})
+    assert r2.allow is False and "fail-closed" in r2.reason, r2
+
+
+@check("【红队 C5】standing_count 必须是非负整数")
+def _t():
+    try:
+        make_window_record(change_hash="h", change_fields=["a"], opened_at=0.0,
+                           closed_at=1.0, standing_count=-1, outcome="中止")
+    except EnumViolation:
+        return
+    raise AssertionError("standing_count=-1 被接受")
+
 # ================================================================ 汇总
 
 if __name__ == "__main__":

@@ -134,7 +134,11 @@ class ToolRegistry:
             return None
         if name not in self._decls:
             raise ToolNotDeclared("工具未声明风险，不得执行: %s" % name)
-        return self._decls[name]
+        decl = self._decls[name]
+        # declare 处已拒绝子类；这里防的是 _decls 被直接换成鸭子类型对象（红队 A6）
+        if type(decl) is not ToolDecl:
+            raise CoreError("工具声明被替换为非 ToolDecl 对象: %s" % type(decl).__name__)
+        return decl
 
     def names(self) -> List[str]:
         return sorted(self._decls)
@@ -338,6 +342,9 @@ def make_window_record(**kw: Any) -> Dict[str, Any]:
     rec = dict(kw)
     if rec["outcome"] not in ("生效", "中止"):
         raise EnumViolation("窗口结果非法（未决不写记录）: %r" % rec["outcome"])
+    sc = rec["standing_count"]
+    if not isinstance(sc, int) or isinstance(sc, bool) or sc < 0:
+        raise EnumViolation("standing_count 必须是非负整数，实得 %r" % (sc,))
     if rec["outcome"] == "生效" and rec["standing_count"] != 0:
         raise EnumViolation("有 %d 个成立反对却记为生效" % rec["standing_count"])
     if rec["outcome"] == "中止" and rec["standing_count"] == 0:

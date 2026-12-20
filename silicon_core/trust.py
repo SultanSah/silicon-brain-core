@@ -140,8 +140,20 @@ class AnchorLog:
     def entries(self) -> List[Dict[str, Any]]:
         if not os.path.exists(self.path):
             return []
+        out: List[Dict[str, Any]] = []
         with open(self.path, encoding="utf-8") as fh:
-            return [json.loads(line) for line in fh if line.strip()]
+            for line in fh:
+                if not line.strip():
+                    continue
+                try:
+                    e = json.loads(line)
+                except ValueError as exc:
+                    # 损坏的锚文件必须 fail-closed，且异常类型可预期（红队 D4）
+                    raise TrustError("锚文件损坏，无法解析: %s" % exc)
+                if not isinstance(e, dict):
+                    raise TrustError("锚文件第 %d 条不是对象" % len(out))
+                out.append(e)
+        return out
 
     @staticmethod
     def _hash(entry: Dict[str, Any]) -> str:
@@ -155,7 +167,9 @@ class AnchorLog:
                 return "锚文件第 %d 条被改写" % i
             if e.get("prev") != prev:
                 return "锚链在第 %d 条断裂" % i
-            if e.get("seq") != i:
+            seq = e.get("seq")
+            # False == 0 会被当成合法序号（红队 A14）
+            if not isinstance(seq, int) or isinstance(seq, bool) or seq != i:
                 return "锚序号不连续（第 %d 条）" % i
             prev = e["anchor_hash"]
         return None
@@ -168,7 +182,15 @@ class AnchorLog:
         if bad is not None:
             raise TrustError("%s，拒绝追加" % bad)
         if entries:
-            prev, seq = entries[-1]["anchor_hash"], entries[-1]["seq"] + 1
+            last = entries[-1]
+            last_len = last.get("length")
+            if not isinstance(last_len, int) or isinstance(last_len, bool):
+                raise TrustError("锚文件末条缺合法 length，拒绝锚定")
+            # 锚定长度必须单调不减：截断链尾后重新锚会掩盖截断（红队 A9）
+            if len(ledger.records) < last_len:
+                raise TrustError("链长度 %d 少于已锚定的 %d，拒绝锚定（尾部可能被截断）"
+                                 % (len(ledger.records), last_len))
+            prev, seq = last["anchor_hash"], last["seq"] + 1
         else:
             prev, seq = ledger.genesis, 0
         entry = {"seq": seq, "prev": prev, "head": ledger.head(),
@@ -192,6 +214,10 @@ class AnchorLog:
         bad = self._broken(entries, ledger.genesis)
         if bad is not None:
             return False, bad
+        # 锚与链都要完好：只查锚会漏掉账本自身的篡改（红队 A12）
+        chain_ok, where = ledger.verify()
+        if not chain_ok:
+            return False, "账本链校验失败（第 %s 条）" % where
         last = entries[-1]
         if last["length"] != len(ledger.records):
             return False, ("链长度 %d 与锚定长度 %d 不符（尾部被截断或未锚定）"

@@ -88,7 +88,8 @@ class Hooks:
             r = self.pre_tool_use(action)
         except Exception as exc:  # 钩子崩溃即 fail-closed
             return HookResult(False, "钩子异常 → fail-closed: %s" % exc)
-        if not isinstance(r, HookResult):
+        # 必须是 HookResult 本体且 allow 仍是真 bool——构造后被篡改或子类跳过校验都算非法（红队 B4）
+        if type(r) is not HookResult or not isinstance(r.allow, bool):
             return HookResult(False, "钩子返回值非法 → fail-closed")
         return r
 
@@ -100,8 +101,8 @@ class Hooks:
             r = self.stop(state)
         except Exception as exc:
             return HookResult(False, "停止钩子异常 → fail-closed: %s" % exc)
-        # 与 gate 对称：返回值非法即 fail-closed（红队 B-2b：裸 True 会抛 AttributeError）
-        if not isinstance(r, HookResult):
+        # 与 gate 对称：返回值非法即 fail-closed（红队 B-2b 裸 True、B4 篡改或子类）
+        if type(r) is not HookResult or not isinstance(r.allow, bool):
             return HookResult(False, "停止钩子返回值非法 → fail-closed")
         return r
 
