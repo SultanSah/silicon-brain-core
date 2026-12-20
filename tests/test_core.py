@@ -754,6 +754,9 @@ subprocess.run(["openssl", "pkey", "-in", _PRIV, "-pubout", "-out", _PUB],
                check=True, capture_output=True)
 subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", _OTHER_PRIV],
                check=True, capture_output=True)
+_OTHER_PUB = os.path.join(_KEYDIR, "other.pub")
+subprocess.run(["openssl", "pkey", "-in", _OTHER_PRIV, "-pubout", "-out", _OTHER_PUB],
+               check=True, capture_output=True)
 
 
 def _trust(criterion, tools):
@@ -1198,6 +1201,81 @@ def _t():
     except ToolNotDeclared:
         pass
     assert s.step == 0, s.step
+
+# ================================================================ v1.9：绑定、导出复算与已知天花板
+
+@check("【红队 C2】judgment_hash 必须属于本会话固化过的判断产物")
+def _t():
+    s = Session("s", _crit(), Ledger(genesis="g"), _tools(), Hooks())
+    try:
+        s._record(gate_allowed=True, **_rec())      # judgment_hash 是编的
+    except CoreError:
+        return
+    raise AssertionError("编造的 judgment_hash 写进了裁决链")
+
+
+@check("账本导出/导入：往返完好")
+def _t():
+    led = Ledger(genesis="g")
+    led.append(_mk())
+    led2 = Ledger.from_json(led.to_json())
+    assert led2.verify() == (True, None), led2.verify()
+    assert len(led2.records) == 1 and led2.head() == led.head()
+
+
+@check("第三方复算工具：完好账本通过，篡改账本不通过")
+def _t():
+    root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+    path = os.path.join(_KEYDIR, "ledger.json")
+    led = Ledger(genesis="g")
+    led.append(_mk())
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(led.to_json())
+    r = subprocess.run([sys.executable, os.path.join(root, "verify_ledger.py"), path],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    led.records[0]["cost"] = 999.0        # 改内容不重算 → 导出后复算必须不通过
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(led.to_json())
+    r2 = subprocess.run([sys.executable, os.path.join(root, "verify_ledger.py"), path],
+                        capture_output=True, text=True)
+    assert r2.returncode == 1, r2.stdout + r2.stderr
+
+
+@check("【已知天花板】授权对象可伪造：_mint 公开，伪造的授权照样能写记录")
+def _t():
+    fake = Authority._mint(_crit(), _tools())
+    rec = make_record(authority=fake, gate_allowed=True, **_rec())
+    # 这是语言天花板，不是已修：改动它必须同时改 THREAT_MODEL 与本条测试
+    assert rec["status"] == "完成"
+
+
+@check("【已知天花板】手工构造的完整记录可入链且 verify 通过")
+def _t():
+    led = Ledger(genesis="g")
+    body = dict(_rec())
+    body["status"] = "完成"
+    body["is_risky"] = True
+    body["eval_set_role"] = None
+    body["rec_hash"] = digest(body)
+    led.append(body)
+    assert led.verify()[0] is True      # 字段集齐全 + 自算 rec_hash 即入链
+
+
+@check("【已知天花板】公钥路径可换：攻击者自签自验也能建起信任根")
+def _t():
+    art = session_artifact(_crit(), _tools())
+    sig = sign(canonical(art).encode("utf-8"), _OTHER_PRIV)
+    tr = TrustRoot(_OTHER_PUB, art, sig)
+    tr.check(_crit(), _tools())         # 通过——只有锚文件里的指纹比对能发现
+
+
+@check("【已知天花板】dataclasses.replace 可造出同 session_id 续链的新会话")
+def _t():
+    import dataclasses
+    s = Session("s", _crit(), Ledger(genesis="g"), _tools(), Hooks())
+    s2 = dataclasses.replace(s, tools=_tools())
+    assert s2.session_id == s.session_id and s2.ledger is s.ledger
 
 # ================================================================ 汇总
 

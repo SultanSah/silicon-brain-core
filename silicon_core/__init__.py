@@ -448,6 +448,26 @@ class Ledger:
         return [r for r in self.records
                 if {k for k in r if k not in self._CHAIN_KEYS} == set(fields)]
 
+    def to_json(self) -> str:
+        """导出为规范 JSON——交给第三方复算。"""
+        return canonical({"genesis": self.genesis, "records": self.records})
+
+    @classmethod
+    def from_json(cls, text: str) -> "Ledger":
+        """导入账本，**不重算链哈希**（否则导入动作本身会掩盖篡改）。
+
+        导入的账本用前必须 verify()；未校验的账本只能当数据看。
+        """
+        try:
+            data = json.loads(text)
+        except ValueError as exc:
+            raise CoreError("账本 JSON 无法解析: %s" % exc)
+        if not isinstance(data, dict) or "genesis" not in data or "records" not in data:
+            raise CoreError("账本 JSON 缺 genesis 或 records")
+        if not isinstance(data["records"], list):
+            raise CoreError("records 必须是数组")
+        return cls(genesis=data["genesis"], records=list(data["records"]))
+
 
 # ---------------------------------------------------------------- 插件
 

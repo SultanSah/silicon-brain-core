@@ -70,6 +70,8 @@ class Session:
         self.pin = Pin(session_id=self.session_id)
         self.pin.pin(self.criterion.as_plugin())
         self.authority = Authority._mint(self.criterion, self.tools)
+        # 本会话固化过的判断产物：裁决留痕的 judgment_hash 必须出自这里（红队 C2）
+        self._judgments: Dict[str, FrozenJudgment] = {}
         if self.trust is not None:
             self.trust.check(self.criterion, self.tools)
 
@@ -106,6 +108,8 @@ class Session:
         self._assert_intact()
         if "status" in kw or "is_risky" in kw or "eval_set_role" in kw:
             raise FieldNotDerived("status / is_risky / eval_set_role 是派生字段")
+        if kw.get("judgment_hash") not in self._judgments:
+            raise CoreError("judgment_hash 不属于本会话固化过的判断产物，不得写入")
         rec = make_record(authority=self.authority, **kw)
         self.ledger.append(rec)
         return rec
@@ -130,6 +134,7 @@ class Session:
         # 固化产物必须自校验通过——否则内容被改而哈希不变
         if not fj.verify():
             raise CoreError("固化判断产物校验失败（内容与哈希不符），不得进入裁决链")
+        self._judgments[fj.reference()] = fj
 
         # 未达阈值或明确弃权 → 不得据此执行任何动作
         if not fj.passed:
