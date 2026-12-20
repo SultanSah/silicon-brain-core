@@ -36,6 +36,6 @@
     <text x="72" y="176" font-size="80" font-weight="700" fill="#FFFFFF" letter-spacing="4">硅基大脑</text>
     <text x="72" y="232" font-size="30" fill="#C7D2FE">可执行核心 · 开源共创宪章</text>
     <text x="72" y="284" font-size="20" fill="#94A3B8">判据是插件，会话钉住 · 记录字段齐备才写得进去 · 信任边界移出进程</text>
-    <text x="72" y="348" font-size="16" fill="#7C89C9" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">core v1.5 · MIT · Python 3.11 · 仅标准库</text>
+    <text x="72" y="348" font-size="16" fill="#7C89C9" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">core v1.6 · MIT · Python 3.11 · 仅标准库</text>
   </g>
 </svg>

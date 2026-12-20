@@ -127,12 +127,12 @@ _art = session_artifact(_c, _t)
 _tr = TrustRoot(_pub, _art, sign(canonical(_art).encode("utf-8"), _priv))
 _c2 = CriterionPlugin(
     name=_c.name, version=_c.version,
-    selection=EvalSet("sel", "择优", ("a",), lambda s: 1.0),
+    selection=EvalSet("sel", "择优", ("a",), lambda s: float(s.get("x", 0))),
     holdout=EvalSet("hold", "确认", ("h1",), lambda s: float(s.get("x", 0))),
     calibration=EvalSet("cal", "标定", ("c1",), lambda s: float(s.get("x", 0))),
-    thresholds=dict(_c.thresholds), counters=EvalCounters(limit=3),
+    thresholds=dict(_c.thresholds, q=0.99), counters=EvalCounters(limit=3),
 )
-assert _c2.as_plugin().pid == _c.as_plugin().pid, "前提：换 scorer 后指纹不变"
+assert _c2.as_plugin().pid != _c.as_plugin().pid, "前提：改阈值后载荷不同"
 _t2 = ToolRegistry()
 _t2.declare(ToolDecl("rm", "可逆"))
 
@@ -142,7 +142,7 @@ expect("直接替换会话的工具表", CoreError, setattr, _s7, "tools", _t2)
 
 _s8 = Session("s", _c, Ledger(genesis="g"), _t, Hooks(), trust=_tr)
 object.__setattr__(_s8, "criterion", _c2)
-expect("绕过冻结换判据（指纹不变）", TrustError, _s8.step_once,
+expect("绕过冻结换判据（改阈值）", TrustError, _s8.step_once,
        judgment=Choice("q", ("甲",), "甲", 0.9),
        action={"name": "x", "tool": "read", "step_kind": "候选比较"})
 

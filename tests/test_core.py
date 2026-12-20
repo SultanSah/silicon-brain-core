@@ -768,7 +768,7 @@ def _t():
     raise AssertionError("改阈值后签名校验仍然通过")
 
 
-@check("【攻击】换评分函数：指纹不变，但签名产物不符")
+@check("【已知限制】换评分函数不被签名检出（评分代码按受信任插件代码对待）")
 def _t():
     c = _crit()
     tr = _trust(c, _tools())
@@ -780,12 +780,10 @@ def _t():
         resolution=dict(c.resolution), thresholds=dict(c.thresholds),
         counters=EvalCounters(limit=c.counters.limit),
     )
-    assert c2.as_plugin().pid == c.as_plugin().pid, "前提：换 scorer 后指纹不变"
-    try:
-        tr.check(c2, _tools())
-    except TrustError:
-        return
-    raise AssertionError("换了评分函数却通过签名校验")
+    assert c2.as_plugin().pid == c.as_plugin().pid, "前提：换 scorer 后载荷不变"
+    # 不抛异常是**设计如此**：第七轮红队 A1–A4、A13 证明源码摘要不可靠，
+    # 签名因此不覆盖评分代码。
+    tr.check(c2, _tools())
 
 
 @check("【攻击】用别的密钥签名 → 拒绝建立信任根")
@@ -812,17 +810,18 @@ def _t():
         raise AssertionError("会话的 %s 竟然被替换" % name)
 
 
-@check("【红队 A-3】object.__setattr__ 绕过冻结换判据 → 信任根拦下")
+@check("【红队 A-3】object.__setattr__ 绕过冻结换判据（改阈值）→ 信任根拦下")
 def _t():
     c = _crit()
     s = Session("s", c, Ledger(genesis="g"), _tools(), Hooks(),
                 trust=_trust(c, _tools()))
     object.__setattr__(s, "criterion", CriterionPlugin(
         name=c.name, version=c.version,
-        selection=EvalSet("sel", "择优", ("a", "b"), lambda s: 1.0),
+        selection=EvalSet("sel", "择优", ("a", "b"), _sc("x")),
         holdout=EvalSet("hold", "确认", ("h1", "h2"), _sc("y")),
         calibration=EvalSet("cal", "标定", ("c1",), _sc("z")),
-        resolution=dict(c.resolution), thresholds=dict(c.thresholds),
+        resolution=dict(c.resolution),
+        thresholds=dict(c.thresholds, q=0.99),
         counters=EvalCounters(limit=c.counters.limit),
     ))
     assert s.criterion.unchanged() is True, "前提：自指校验对换对象无能为力"

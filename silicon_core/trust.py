@@ -1,16 +1,16 @@
 # -*- coding: utf-8 -*-
-"""进程外信任：判据产物签名 + 链头与长度锚定。
+"""进程外信任：判据与工具表产物签名 + 链头与长度锚定。
 
 THREAT_MODEL 第 4 节：进程内的守卫只能防误用，要防对手，边界必须移出进程。
 本模块给出其中两项的最小实现：
 
-1. **判据产物签名**——签名覆盖 as_plugin() 载荷**与评分代码本身**。
-   只签载荷等于没签：载荷不含 scorer，改 scorer 后指纹不变（THREAT_MODEL 3.3）。
+1. **产物签名**——覆盖判据载荷（as_plugin()）与工具表的（名称, 风险, 权限）。
+   **不覆盖评分代码**：第七轮红队证明源码摘要是评分行为的不可靠代理
+   （A1–A4、A13 五种绕过），所以评分代码按受信任的插件代码对待。
 2. **链头与长度锚定**——把 (链头, 长度) 追加到进程外的只追加文件。
-   尾部重写与截断会让锚与链不符（THREAT_MODEL 3.5）。
 
-诚实边界：两者都只能让「替换 / 重写」变成**可被第三方检出**，
-不能阻止掌握写权限的一方把锚文件整体重写。锚文件必须入版本库或由第三方持有副本。
+诚实边界：签名只能防「整体换掉判据 / 工具表」，防不住评分行为变更；
+锚定防不住「截断后重新锚」（A9）。锚文件必须入版本库或由第三方持有副本。
 签名用 openssl 命令行（ed25519），不引入第三方 Python 依赖。
 """
 from __future__ import annotations
@@ -18,7 +18,6 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
-import inspect
 import json
 import os
 import subprocess
@@ -37,33 +36,15 @@ class TrustError(CoreError):
 
 # ---------------------------------------------------------------- 判据产物
 
-def _code_digest(obj: Any) -> str:
-    """对象所在源文件与对象源码的联合摘要。取不到即拒绝（fail-closed）。"""
-    path = inspect.getsourcefile(obj) or inspect.getsourcefile(type(obj))
-    if not path or not os.path.isfile(path):
-        raise TrustError("取不到 %r 的源文件，无法纳入签名范围" % (obj,))
-    with open(path, "rb") as fh:
-        file_sha = hashlib.sha256(fh.read()).hexdigest()
-    try:
-        body = inspect.getsource(obj)
-    except (OSError, TypeError) as exc:
-        raise TrustError("取不到 %r 的源码，无法纳入签名范围: %s" % (obj, exc))
-    return digest({"file": file_sha, "source": body})
-
-
 def criterion_artifact(criterion: Any) -> Dict[str, Any]:
-    """判据产物：插件指纹 + 载荷 + 判据类与三个评分函数的代码摘要。"""
+    """判据产物：插件指纹 + 载荷。
+
+    **不覆盖评分代码**：第七轮红队证明源码摘要是评分行为的不可靠代理
+    （A1–A4、A13 五种方式都能改行为而不改摘要），所以评分代码按受信任的
+    插件代码对待——与钩子不隔离插件代码是同一条限制。
+    """
     plugin = criterion.as_plugin()
-    return {
-        "pid": plugin.pid,
-        "payload": plugin.payload,
-        "code": {
-            "criterion": _code_digest(type(criterion)),
-            "selection": _code_digest(criterion.selection.scorer),
-            "holdout": _code_digest(criterion.holdout.scorer),
-            "calibration": _code_digest(criterion.calibration.scorer),
-        },
-    }
+    return {"pid": plugin.pid, "payload": plugin.payload}
 
 
 def tools_artifact(tools: Any) -> Dict[str, Any]:
@@ -121,10 +102,11 @@ def verify_signature(data: bytes, sig_b64: str, pubkey: str) -> bool:
 
 
 class TrustRoot:
-    """信任根：维护者公钥 + 已签名的判据产物。
+    """信任根：维护者公钥 + 已签名的会话产物（判据载荷 + 工具表）。
 
-    构造时验签一次；此后每次 check 只比对实时判据与签名产物是否一致——
-    换掉判据对象、改掉评分函数、改掉阈值，都会让比对失败。
+    构造时验签一次；此后每次 check 只比对实时产物与签名产物是否一致——
+    换掉判据对象、改阈值、换工具表都会让比对失败；**改评分函数不会**，
+    评分代码不在签名范围内。
     """
 
     def __init__(self, pubkey: str, artifact: Dict[str, Any], sig_b64: str) -> None:
@@ -139,8 +121,8 @@ class TrustRoot:
     def check(self, criterion: Any, tools: Any) -> None:
         """实时判据与工具表必须与签名产物逐字一致。"""
         if canonical(session_artifact(criterion, tools)) != canonical(self.artifact):
-            raise TrustError("判据或工具表与签名产物不一致"
-                             "（被替换，或阈值、评分代码、风险声明已变）")
+            raise TrustError("判据载荷或工具表与签名产物不一致"
+                             "（判据被替换，或阈值、风险声明已变）")
 
 
 # ---------------------------------------------------------------- 锚定
