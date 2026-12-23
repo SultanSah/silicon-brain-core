@@ -559,12 +559,12 @@ def _t():
 
 @check("【攻击】窗口结果入链，replay 能检出漏检")
 def _t():
-    led = Ledger(genesis="g")
+    led, ev = _ev_ledger()
     w = PublicWindow(("th.x",), "H1", 1.0, 0.0, ledger=led)
     assert w.close(now=10.0) == "生效"
     assert len(led.of_kind("窗口")) == 1, "窗口结果未入链"
-    # 事后出现成立反对（证据指向链上真实记录）→ replay 必须检出
-    w.submit(Objection("th.x", "H1", "alice", "ev", led.of_kind("窗口")[0]["rec_hash"]))
+    # 事后出现成立反对（证据指向链上「做过的事」的记录）→ replay 必须检出
+    w.submit(Objection("th.x", "H1", "alice", "ev", ev))
     ok, where = w.replay()
     assert ok is False and where == "th.x", (ok, where)
 
@@ -944,7 +944,7 @@ def _t():
     e["chain_hash"] = digest({"prev": e["prev_hash"], "rec": e["rec_hash"]})
     assert led.verify()[0] is True, "前提：链自校验对尾部重写无能为力"
     ok, why = log.verify(led)
-    assert ok is False and "链头" in why, (ok, why)
+    assert ok is False and ("链头" in why or "前缀" in why), (ok, why)
 
 
 @check("锚定后继续追加 → 未锚定的尾部判失败")
@@ -1276,6 +1276,219 @@ def _t():
     s = Session("s", _crit(), Ledger(genesis="g"), _tools(), Hooks())
     s2 = dataclasses.replace(s, tools=_tools())
     assert s2.session_id == s.session_id and s2.ledger is s.ledger
+
+# ================================================================ 第八轮红队：v2.0 回归
+
+@check("【红队 A11/A12】会话的 trust / ledger / hooks / sandbox_tier 建立后不可替换")
+def _t():
+    s = Session("s", _crit(), Ledger(genesis="g"), _tools(), Hooks())
+    for name, value in (("trust", None), ("ledger", Ledger(genesis="g2")),
+                        ("hooks", Hooks()), ("sandbox_tier", 5)):
+        try:
+            setattr(s, name, value)
+        except CoreError:
+            continue
+        raise AssertionError("会话的 %s 竟然被替换" % name)
+
+
+@check("【红队 A13】锚定前必须复核：篡改判据后不得锚成 signed=True")
+def _t():
+    c = _crit()
+    tools = _tools()
+    s = Session("s", c, Ledger(genesis="g"), tools, Hooks(), trust=_trust(c, tools))
+    log = AnchorLog(os.path.join(_KEYDIR, "a13.jsonl"))
+    c.thresholds["q"] = 0.99
+    try:
+        s.anchor(log)
+    except (CoreError, TrustError, PinViolation):
+        return
+    raise AssertionError("判据被篡改后仍然锚定成功")
+
+
+@check("【红队 A06】槽位角色对调必须被拒")
+def _t():
+    try:
+        CriterionPlugin(
+            name="c", version="1.0",
+            selection=EvalSet("sel", "确认", ("a",), _sc("x")),
+            holdout=EvalSet("hold", "择优", ("h1",), _sc("y")),
+            calibration=EvalSet("cal", "标定", ("c1",), _sc("z")),
+            counters=EvalCounters(limit=2),
+        )
+    except ValueError:
+        return
+    raise AssertionError("对调 selection/holdout 的角色竟然被接受")
+
+
+@check("【红队 A05】留出集改名不重置确认计数（身份由角色与内容决定）")
+def _t():
+    c = _crit(limit=1)
+    led = Ledger(genesis="g")
+    s = Session("s", c, led, _tools(), Hooks())
+    s.step_once(judgment=Choice("q", ("甲",), "甲", 0.9),
+                action={"name": "x", "tool": "read", "eval_set_id": c.holdout.set_id,
+                        "score": 0.9, "step_kind": "一次性确认"})
+    c2 = CriterionPlugin(
+        name=c.name, version=c.version,
+        selection=EvalSet("选择集改名", "择优", ("a", "b"), _sc("x")),
+        holdout=EvalSet("留出集改名", "确认", ("h1", "h2"), _sc("y")),
+        calibration=EvalSet("校准集改名", "标定", ("c1",), _sc("z")),
+        resolution=dict(c.resolution), thresholds=dict(c.thresholds),
+        counters=EvalCounters(limit=1),
+    )
+    assert c2.holdout.set_id == c.holdout.set_id, "前提：改名后身份不变"
+    s2 = Session("s", c2, led, _tools(), Hooks())
+    try:
+        s2.step_once(judgment=Choice("q", ("甲",), "甲", 0.9),
+                     action={"name": "x", "tool": "read", "eval_set_id": c2.holdout.set_id,
+                             "score": 0.9, "step_kind": "一次性确认"})
+    except CoreError:
+        return
+    raise AssertionError("改名后确认额度被重置")
+
+
+@check("【红队 A08】记录字段必须与固化判断产物一致")
+def _t():
+    s = Session("s", _crit(), Ledger(genesis="g"), _tools(), Hooks())
+    out = s.step_once(judgment=Choice("q", ("甲",), "甲", 0.9),
+                      action={"name": "x", "tool": "read", "step_kind": "候选比较"})
+    jh = out.frozen.reference()
+    try:
+        s._record(turn=0, step=9, question_type="Choice", question_id="别的题",
+                  choice="乙", action="x", tool="read", duration=0.0, cost=0.0,
+                  gate_allowed=True, eval_set_id=None, score=None,
+                  step_kind="候选比较", judgment_hash=jh)
+    except CoreError:
+        return
+    raise AssertionError("记录字段与固化产物不一致却写入成功")
+
+
+@check("【红队 A28/A29】会话拒绝鸭子类型的判据与工具表")
+def _t():
+    class FakeCriterion:
+        def as_plugin(self):
+            return _crit().as_plugin()
+
+    for bad in (FakeCriterion(), _tools.__class__):
+        try:
+            Session("s", bad, Ledger(genesis="g"), _tools(), Hooks())
+        except CoreError:
+            continue
+        raise AssertionError("鸭子类型的判据被会话接受")
+    try:
+        Session("s", _crit(), Ledger(genesis="g"), object(), Hooks())
+    except CoreError:
+        return
+    raise AssertionError("鸭子类型的工具表被会话接受")
+
+
+@check("【红队 A20】会话建立时账本必须完好")
+def _t():
+    led = Ledger(genesis="g")
+    led.append(_mk())
+    led.records[0]["cost"] = 999.0
+    try:
+        Session("s", _crit(), led, _tools(), Hooks())
+    except CoreError:
+        return
+    raise AssertionError("损坏的账本被会话接受")
+
+
+@check("【红队 A01/A02】反对记录与窗口结果记录自身不能当证据")
+def _t():
+    led = Ledger(genesis="g")
+    w = PublicWindow(("th.x",), "H1", 1.0, 0.0, ledger=led)
+    w.close(now=10.0)
+    win_hash = led.of_kind("窗口")[0]["rec_hash"]
+    assert w.submit(Objection("th.x", "H1", "alice", "ev", win_hash)) is False
+    obj_hash = led.of_kind("反对")[0]["rec_hash"] if led.of_kind("反对") else None
+    if obj_hash:
+        assert w.submit(Objection("th.x", "H1", "alice", "ev", obj_hash)) is False
+
+
+@check("【红队 A03/A04】replay 只认传入账本：置空 ledger 或缩小字段集都无效")
+def _t():
+    led, ev = _ev_ledger()
+    w = PublicWindow(("th.x",), "H1", 1.0, 0.0, ledger=led)
+    assert w.close(now=10.0) == "生效"
+    w.submit(Objection("th.x", "H1", "alice", "ev", ev))
+    w.ledger = None                      # 攻击者置空窗口的账本
+    ok, where = w.replay(led)            # 传入原账本 → 仍须检出
+    assert ok is False and where == "th.x", (ok, where)
+    w2 = PublicWindow(("别的字段",), "H1", 1.0, 0.0, ledger=led)
+    ok2, _ = w2.replay(led)              # 缩小 change_fields 也无效
+    assert ok2 is False, ok2
+
+
+@check("【红队 A09】改写已锚定部分后再锚 → 锚校验必须失败")
+def _t():
+    led = Ledger(genesis="g")
+    led.append(_mk())
+    led.append(_mk(step=2))
+    log = AnchorLog(os.path.join(_KEYDIR, "a09b.jsonl"))
+    log.append(led, session_id="s", criterion_pid="p", signed=True, pubkey_fp="f")
+    e = led.records[0]
+    e["cost"] = 999.0
+    e["rec_hash"] = digest({k: v for k, v in e.items() if k not in led._CHAIN_KEYS})
+    prev = e["prev_hash"]
+    e["chain_hash"] = digest({"prev": prev, "rec": e["rec_hash"]})
+    prev = e["chain_hash"]
+    for r in led.records[1:]:            # 重算后缀
+        r["prev_hash"] = prev
+        r["chain_hash"] = digest({"prev": prev, "rec": r["rec_hash"]})
+        prev = r["chain_hash"]
+    assert led.verify()[0] is True, "前提：等长重写后链自校验通过"
+    log.append(led, session_id="s", criterion_pid="p", signed=True, pubkey_fp="f")
+    ok, why = log.verify(led)
+    assert ok is False and "前缀" in why, (ok, why)
+
+
+@check("【红队 A10】锚条 length 非整数必须被拒")
+def _t():
+    led = Ledger(genesis="g")
+    log = AnchorLog(os.path.join(_KEYDIR, "a10.jsonl"))
+    log.append(led, session_id="s", criterion_pid="p", signed=True, pubkey_fp="f")
+    entries = log.entries()
+    entries[0]["length"] = True
+    entries[0]["anchor_hash"] = AnchorLog._hash(entries[0])
+    with open(log.path, "w", encoding="utf-8") as fh:
+        for e in entries:
+            fh.write(canonical(e) + chr(10))
+    ok, why = log.verify(led)
+    assert ok is False and "length" in why, (ok, why)
+
+
+@check("【红队 A14/A15】导入拒绝非对象元素；verify 拒绝非法字段集与自相矛盾窗口记录")
+def _t():
+    try:
+        Ledger.from_json('{"genesis": "g", "records": [1]}')
+    except CoreError:
+        pass
+    else:
+        raise AssertionError("from_json 接受了非对象元素")
+    led = Ledger(genesis="g")
+    led.append(_mk())
+    bad = dict(led.records[0])
+    bad["多余字段"] = 1
+    bad["rec_hash"] = digest({k: v for k, v in bad.items() if k not in led._CHAIN_KEYS})
+    bad["prev_hash"] = led.genesis
+    bad["chain_hash"] = digest({"prev": led.genesis, "rec": bad["rec_hash"]})
+    led.records = [bad]
+    assert led.verify()[0] is False, "非法字段集的记录通过了链校验"
+
+
+@check("【红队 A17】str 子类不能绕过「不启动」规则")
+def _t():
+    class S(str):
+        def __ne__(self, other):
+            return False
+
+    try:
+        make_record(authority=_auth(), gate_allowed=True, **_rec(
+            tool=None, choice=S("删除"), action=S("删除")))
+    except ToolNotDeclared:
+        return
+    raise AssertionError("str 子类伪造相等，绕过了不启动规则")
 
 # ================================================================ 汇总
 

@@ -53,7 +53,8 @@ class Session:
     #: 建立后不可替换——红队证明替换 tools 会让闸门按新表放行、记录却按旧表写（C-14），
     #: 替换 criterion 让自指校验失效（A-3）。刻意绕过仍可用 object.__setattr__，
     #: 那一层由信任根的产物比对拦住。
-    _FROZEN = ("criterion", "tools", "authority")
+    _FROZEN = ("criterion", "tools", "authority", "trust", "ledger", "hooks",
+               "sandbox_tier", "_judgments")
 
     def __setattr__(self, name: str, value: Any) -> None:
         if name in self._FROZEN and name in self.__dict__:
@@ -67,6 +68,17 @@ class Session:
         object.__delattr__(self, name)
 
     def __post_init__(self) -> None:
+        # 鸭子类型的判据/工具表能用 as_plugin() 冒充签名产物（红队 A28/A29）：
+        # 会话只接受本体，行为才与载荷绑定。
+        if type(self.criterion) is not CriterionPlugin:
+            raise CoreError("判据必须是 CriterionPlugin 本体，不得是 %s"
+                            % type(self.criterion).__name__)
+        if type(self.tools) is not ToolRegistry:
+            raise CoreError("工具表必须是 ToolRegistry 本体，不得是 %s"
+                            % type(self.tools).__name__)
+        ok, where = self.ledger.verify()
+        if not ok:
+            raise CoreError("会话建立时账本链校验失败（第 %s 条），不得继续写入" % where)
         self.pin = Pin(session_id=self.session_id)
         self.pin.pin(self.criterion.as_plugin())
         self.authority = Authority._mint(self.criterion, self.tools)
@@ -108,8 +120,14 @@ class Session:
         self._assert_intact()
         if "status" in kw or "is_risky" in kw or "eval_set_role" in kw:
             raise FieldNotDerived("status / is_risky / eval_set_role 是派生字段")
-        if kw.get("judgment_hash") not in self._judgments:
+        jh = kw.get("judgment_hash")
+        fj = self._judgments.get(jh) if type(jh) is str else None
+        if fj is None:
             raise CoreError("judgment_hash 不属于本会话固化过的判断产物，不得写入")
+        # 只查「在不在登记簿」不够：记录的字段必须与固化产物一致（红队 A08）
+        if (type(kw.get("question_id")) is not str or kw["question_id"] != fj.question_id
+                or type(kw.get("choice")) is not str or kw["choice"] != fj.verdict):
+            raise CoreError("记录字段与固化判断产物不一致（question_id / choice）")
         rec = make_record(authority=self.authority, **kw)
         self.ledger.append(rec)
         return rec
@@ -194,6 +212,7 @@ class Session:
     # ---- 锚定 ----
     def anchor(self, log: AnchorLog) -> Dict[str, Any]:
         """把当前链头与长度锚到进程外。未验签的会话照样锚，但 signed=False。"""
+        self._assert_intact()      # 红队 A13：锚定前必须复核，否则篡改后仍 signed=True
         return log.append(self.ledger, session_id=self.session_id,
                           criterion_pid=self.criterion.as_plugin().pid,
                           signed=self.trust is not None,

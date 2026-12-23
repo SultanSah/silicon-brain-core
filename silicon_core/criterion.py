@@ -28,8 +28,11 @@ class EvalSet:
 
     @property
     def set_id(self) -> str:
-        """集合身份（含名称与角色），用于记录里的 eval_set_id。"""
-        return digest({"name": self.name, "role": self.role, "items": list(self.items)})
+        """集合身份：**由角色与用例内容决定，不含名称**。
+
+        红队 A05：身份含名称时，留出集改名即可重置链上的确认计数。
+        """
+        return digest({"role": self.role, "items": sorted(self.items)})
 
     @property
     def content_key(self) -> str:
@@ -86,9 +89,13 @@ class CriterionPlugin:
     def __post_init__(self) -> None:
         # 记录创建时的内容指纹。Session 每步据此校验判据未被中途篡改。
         object.__setattr__(self, "_pid_at_creation", self.as_plugin().pid)
-        roles = {self.selection.role, self.holdout.role, self.calibration.role}
-        if roles != {"择优", "确认", "标定"}:
-            raise ValueError("三个集合的角色必须分别是 择优/确认/标定，实得 %s" % roles)
+        # 槽位绑定，不是多重集：红队 A06 证明只查多重集时，对调 selection/holdout
+        # 的角色即可让留出集得分进入候选比较且不计数。
+        for slot, s, role in (("selection", self.selection, "择优"),
+                              ("holdout", self.holdout, "确认"),
+                              ("calibration", self.calibration, "标定")):
+            if s.role != role:
+                raise ValueError("槽位 %s 的角色必须是 %s，实得 %s" % (slot, role, s.role))
         # 不相交要比对**用例集合**，不能只比 set_id——
         # set_id 含名称与角色，两个名称不同但用例相同的集合仍会算出不同哈希，
         # 那不是真的不相交（同一批题被当成三个集合，留出集就形同虚设）。
@@ -119,7 +126,7 @@ class CriterionPlugin:
 
     def role_of(self, set_id: Optional[str]) -> Optional[str]:
         """集合角色查表。**派生字段的来源**——调用方不得自填。"""
-        if set_id is None:
+        if type(set_id) is not str:      # 鸭子类型的 str 子类可伪造相等（红队 A18）
             return None
         for s in (self.selection, self.holdout, self.calibration):
             if s.set_id == set_id:

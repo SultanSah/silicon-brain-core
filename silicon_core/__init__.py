@@ -254,7 +254,7 @@ def make_record(*, authority: "Authority",
     # judgment_hash 必须形如 64 位十六进制——红队证明空串、None、123、
     # 「not-a-hash」都被接受，而核心不保存固化产物供复核。
     jh = rec["judgment_hash"]
-    if not (isinstance(jh, str) and len(jh) == 64
+    if not (type(jh) is str and len(jh) == 64
             and all(c in "0123456789abcdef" for c in jh)):
         raise EnumViolation("judgment_hash 必须是 64 位小写十六进制，实得 %r" % (jh,))
 
@@ -267,12 +267,16 @@ def make_record(*, authority: "Authority",
     if rec["tool"] is None and gate_allowed:
         # 「不启动」必须结论与动作名一致——否则任意动作名都能写出一条
         # 免工具声明的「完成」记录（红队 B3 / B-6c）。
-        if rec["choice"] != "不启动" or rec["action"] != "不启动":
+        # 用 type(...) is str：str 子类可伪造 __eq__/__ne__（红队 A17）。
+        if not (type(rec["choice"]) is str and rec["choice"] == "不启动"
+                and type(rec["action"]) is str and rec["action"] == "不启动"):
             raise ToolNotDeclared("声称完成的判断必须声明工具；"
                                   "「不启动」要求结论与动作名一致")
 
     # --- eval_set_role 派生 + 集合身份强制 ---
     sid = rec["eval_set_id"]
+    if sid is not None and type(sid) is not str:
+        raise EnumViolation("eval_set_id 必须是字符串或 None，实得 %s" % type(sid).__name__)
     role = criterion.role_of(sid)
     if sid is not None and role is None:
         raise SetNotRegistered("eval_set_id 不在三集合登记哈希内，不得写入: %s" % sid)
@@ -332,6 +336,8 @@ def make_comparison_record(*, authority: "Authority", **kw: Any) -> Dict[str, An
     rec = dict(kw)
     criterion = authority.criterion
     sid = rec["eval_set_id"]
+    if sid is not None and type(sid) is not str:
+        raise EnumViolation("eval_set_id 必须是字符串或 None，实得 %s" % type(sid).__name__)
     role = criterion.role_of(sid)
     if sid is not None and role is None:
         raise SetNotRegistered("eval_set_id 不在三集合登记哈希内: %s" % sid)
@@ -430,6 +436,15 @@ class Ledger:
             if e.get("prev_hash") != prev:
                 return False, i
             body = {k: v for k, v in e.items() if k not in self._CHAIN_KEYS}
+            # 字段集必须精确匹配某一类记录，窗口记录必须自洽——
+            # 否则导入的畸形账本能通过链校验（红队 A15）。
+            if not any(set(body) == set(f) for _n, f in self._KINDS):
+                return False, i
+            if set(body) == set(WINDOW_FIELDS):
+                try:
+                    make_window_record(**body)
+                except CoreError:
+                    return False, i
             if digest(body) != e.get("rec_hash"):
                 return False, i
             expect = digest({"prev": prev, "rec": e["rec_hash"]})
@@ -466,6 +481,8 @@ class Ledger:
             raise CoreError("账本 JSON 缺 genesis 或 records")
         if not isinstance(data["records"], list):
             raise CoreError("records 必须是数组")
+        if not all(isinstance(r, dict) for r in data["records"]):
+            raise CoreError("records 的元素必须是对象")
         return cls(genesis=data["genesis"], records=list(data["records"]))
 
 

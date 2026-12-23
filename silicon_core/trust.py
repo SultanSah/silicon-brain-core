@@ -177,8 +177,10 @@ class AnchorLog:
                 return "锚链在第 %d 条断裂" % i
             seq = e.get("seq")
             # False == 0 会被当成合法序号（红队 A14）
-            if not isinstance(seq, int) or isinstance(seq, bool) or seq != i:
+            if type(seq) is not int or seq != i:
                 return "锚序号不连续（第 %d 条）" % i
+            if type(e.get("length")) is not int:
+                return "锚条 %d 的 length 不是整数（红队 A10）" % i
             prev = e["anchor_hash"]
         return None
 
@@ -229,6 +231,15 @@ class AnchorLog:
         chain_ok, where = ledger.verify()
         if not chain_ok:
             return False, "账本链校验失败（第 %s 条）" % where
+        # 每条锚都要与链的前缀对得上——只比末条会漏掉「改写已锚定部分后再锚」（红队 A09）
+        for e in entries:
+            n = e["length"]
+            if n > len(ledger.records):
+                return False, ("锚定长度 %d 超过当前链长 %d（尾部被截断）"
+                               % (n, len(ledger.records)))
+            prefix_head = ledger.records[n - 1]["chain_hash"] if n else ledger.genesis
+            if prefix_head != e["head"]:
+                return False, ("锚条 seq=%s 与链前缀不符（已锚定部分被改写）" % e["seq"])
         last = entries[-1]
         if last["length"] != len(ledger.records):
             return False, ("链长度 %d 与锚定长度 %d 不符（尾部被截断或未锚定）"

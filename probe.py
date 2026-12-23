@@ -107,10 +107,11 @@ expect("留出集进选择步骤", EnumViolation,
 
 # 攻击 6：窗口生效后补交反对，replay 是否检出
 led = Ledger(genesis="g")
+led.append(make_record(authority=auth(), gate_allowed=True, **base()))
 w = PublicWindow(("th.x",), "H1", 1.0, 0.0, ledger=led)
 w.close(now=10.0)
-# 证据必须是链上真实记录的 rec_hash（红队 D5：伪造哈希不成立）
-w.submit(Objection("th.x", "H1", "alice", "ev", led.of_kind("窗口")[0]["rec_hash"]))
+# 证据必须是链上「做过的事」的记录（红队 A01/A02：窗口结果与反对记录自身不能当证据）
+w.submit(Objection("th.x", "H1", "alice", "ev", led.of_kind("留痕")[0]["rec_hash"]))
 ok, where = w.replay()
 report("事后补交反对的漏检", not ok, "replay ok=%s where=%s" % (ok, where))
 

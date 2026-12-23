@@ -130,7 +130,7 @@ class Objection:
         红队证明：只判 bool(evidence_hash)，「not-a-hash」也能让反对成立。
         """
         h = self.evidence_hash
-        return (isinstance(h, str) and len(h) == 64
+        return (type(h) is str and len(h) == 64
                 and all(c in "0123456789abcdef" for c in h))
 
 
@@ -168,30 +168,41 @@ class PublicWindow:
     closed_at: Optional[float] = None
     outcome: Optional[str] = None
 
-    def _evidence_on_chain(self, o: Objection) -> bool:
-        """证据必须指向账本里真实存在的记录。
+    def _evidence_on_chain(self, o: Objection, led: Any) -> bool:
+        """证据必须指向账本里**做过的事**的记录。
 
-        红队 D5：只校验 64 位十六进制形状时，伪造一个哈希就能零成本中止窗口。
-        无账本则无法核验 → 不成立（fail-closed）。
+        红队 D5：只校验 64 位十六进制形状时，伪造哈希就能零成本中止窗口；
+        红队 A01/A02：反对记录与窗口结果记录自身也能当证据，形成自证循环。
+        因此证据只能是裁决留痕或候选比较记录。无账本即不成立（fail-closed）。
         """
-        if self.ledger is None:
+        if led is None or type(o.evidence_hash) is not str:
             return False
-        return any(r.get("rec_hash") == o.evidence_hash for r in self.ledger.records)
+        for kind in ("留痕", "候选比较"):
+            for r in led.of_kind(kind):
+                if r.get("rec_hash") == o.evidence_hash:
+                    return True
+        return False
 
-    def _chain_objections(self) -> List[Objection]:
+    def _objections_from(self, led: Any) -> List[Objection]:
         """从账本读回本变更的反对。内存列表可被清空，链不会（红队 C9 / B5）。"""
         out: List[Objection] = []
-        for r in self.ledger.of_kind("反对"):
-            if r.get("change_hash") != self.change_hash:
+        for r in led.of_kind("反对"):
+            if type(r.get("change_hash")) is not str or r["change_hash"] != self.change_hash:
                 continue
             out.append(Objection(field_path=r["field_path"], change_hash=r["change_hash"],
                                  objector=r["objector"], evidence_ref=r["evidence_ref"],
                                  evidence_hash=r["evidence_hash"]))
         return out
 
-    def _all_objections(self) -> List[Objection]:
-        """有账本以链为准；无账本才退回内存列表。"""
-        return self._chain_objections() if self.ledger is not None else self.objections
+    def _is_standing(self, o: Objection, led: Any, fields: Any) -> bool:
+        """成立判据：结构齐备 ∧ 证据形如哈希 ∧ **证据在链上** ∧ 归属本变更 ∧ 字段路径 ∈ 字段集合。
+
+        类型用 `type(...) is str`：str 子类可伪造相等（红队 A18）。
+        """
+        return (o.is_wellformed() and o.has_evidence()
+                and self._evidence_on_chain(o, led)
+                and type(o.change_hash) is str and o.change_hash == self.change_hash
+                and type(o.field_path) is str and o.field_path in fields)
 
     def submit(self, obj: Objection) -> bool:
         """提交反对。**即入链**；字段不全者不予受理但须留痕。"""
@@ -203,21 +214,14 @@ class PublicWindow:
             ))
         else:
             self.objections.append(obj)
-        # 成立 = 结构齐备 ∧ 证据形如哈希 ∧ **证据在链上** ∧ 归属本变更 ∧ 字段路径 ∈ 变更字段集合
-        return (obj.is_wellformed() and obj.has_evidence()
-                and self._evidence_on_chain(obj)
-                and obj.change_hash == self.change_hash
-                and obj.field_path in self.change_fields)
-
-    def _belongs(self, o: Objection) -> bool:
-        return o.change_hash == self.change_hash
+        return self._is_standing(obj, self.ledger, self.change_fields)
 
     def standing(self) -> List[Objection]:
-        """成立的反对。以链上反对记录为准（内存列表可被清空）。"""
-        return [o for o in self._all_objections()
-                if self._belongs(o) and o.is_wellformed() and o.has_evidence()
-                and self._evidence_on_chain(o)
-                and o.field_path in self.change_fields]
+        """成立的反对。以链上反对记录为准；**无账本则证据无法核验，一律不成立**。"""
+        if self.ledger is None:
+            return []
+        return [o for o in self._objections_from(self.ledger)
+                if self._is_standing(o, self.ledger, self.change_fields)]
 
     def close(self, now: float) -> str:
         """窗口期满。返回 '生效' / '中止'。
@@ -260,13 +264,23 @@ class PublicWindow:
         led = ledger if ledger is not None else self.ledger
         if led is None:
             raise CoreError("replay 需要账本")
+        # 一切以**传入的账本**为准：反对读链、证据读链、字段集合读窗口结果记录。
+        # 红队 A03/A03b/A04：不能退回调用方对象的内存状态，否则置空 ledger 或缩小
+        # change_fields 就能让 replay 放行。
+        chain_ok, where = led.verify()
+        if not chain_ok:
+            return False, "账本链校验失败（第 %s 条）" % where
         recorded = [r for r in led.of_kind("窗口")
-                    if r.get("change_hash") == self.change_hash]
+                    if type(r.get("change_hash")) is str
+                    and r["change_hash"] == self.change_hash]
         # fail-closed：没有窗口结果记录 = 漏检，不是通过。
         # 红队证明：取不到记录时直接返回通过，未决与从未关闭的变更都能蒙混过关。
         if not recorded:
             return False, "无窗口结果记录（未决或从未关闭）"
+        objections = self._objections_from(led)
         for r in recorded:
-            if r.get("outcome") == "生效" and self.standing():
-                return False, self.standing()[0].field_path
+            fields = set(r.get("change_fields") or ())
+            standing = [o for o in objections if self._is_standing(o, led, fields)]
+            if r.get("outcome") == "生效" and standing:
+                return False, standing[0].field_path
         return True, None
