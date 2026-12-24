@@ -473,8 +473,15 @@ class Ledger:
 
         导入的账本用前必须 verify()；未校验的账本只能当数据看。
         """
+        def _no_dup(pairs):
+            # 重复键的 JSON 语义歧义（json.loads 取后者），第三方复算必须拒绝
+            keys = [k for k, _ in pairs]
+            if len(keys) != len(set(keys)):
+                raise CoreError("账本 JSON 含重复键，语义歧义，拒绝导入")
+            return dict(pairs)
+
         try:
-            data = json.loads(text)
+            data = json.loads(text, object_pairs_hook=_no_dup)
         except ValueError as exc:
             raise CoreError("账本 JSON 无法解析: %s" % exc)
         if not isinstance(data, dict) or "genesis" not in data or "records" not in data:

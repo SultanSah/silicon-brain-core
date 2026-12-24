@@ -133,6 +133,14 @@ class TrustRoot:
                              "（判据被替换，或阈值、风险声明已变）")
 
 
+def _no_dup_pairs(pairs):
+    """锚文件同样拒绝重复键——语义歧义的锚不能作为第三方比对依据。"""
+    keys = [k for k, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise TrustError("锚文件含重复键，语义歧义，拒绝解析")
+    return dict(pairs)
+
+
 # ---------------------------------------------------------------- 锚定
 
 class AnchorLog:
@@ -154,7 +162,7 @@ class AnchorLog:
                 if not line.strip():
                     continue
                 try:
-                    e = json.loads(line)
+                    e = json.loads(line, object_pairs_hook=_no_dup_pairs)
                 except ValueError as exc:
                     # 损坏的锚文件必须 fail-closed，且异常类型可预期（红队 D4）
                     raise TrustError("锚文件损坏，无法解析: %s" % exc)

@@ -1490,6 +1490,28 @@ def _t():
         return
     raise AssertionError("str 子类伪造相等，绕过了不启动规则")
 
+@check("【红队 A14】导入拒绝重复键（语义歧义的账本不得进入复算）")
+def _t():
+    led = Ledger(genesis="g")
+    led.append(_mk())
+    text = led.to_json().replace('"cost":0.01', '"cost":999.0,"cost":0.01')
+    try:
+        Ledger.from_json(text)
+    except CoreError:
+        pass
+    else:
+        raise AssertionError("含重复键的账本 JSON 被接受")
+    log = AnchorLog(os.path.join(_KEYDIR, "dup.jsonl"))
+    log.append(led, session_id="s", criterion_pid="p", signed=True, pubkey_fp="f")
+    line = open(log.path, encoding="utf-8").read().strip()
+    with open(log.path, "w", encoding="utf-8") as fh:
+        fh.write(line.replace('"seq":0', '"seq":0,"seq":0') + chr(10))
+    try:
+        log.entries()
+    except TrustError:
+        return
+    raise AssertionError("含重复键的锚文件被接受")
+
 # ================================================================ 汇总
 
 if __name__ == "__main__":
