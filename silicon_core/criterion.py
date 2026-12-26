@@ -12,9 +12,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Optional, Tuple
 
-from . import Plugin, digest
+from . import CoreError, Plugin, canonical, digest
 
-__all__ = ["EvalSet", "CriterionPlugin", "EvalCounters"]
+__all__ = ["EvalSet", "CriterionPlugin", "EvalCounters", "DataCriterion", "SetRef"]
 
 
 @dataclass(frozen=True)
@@ -140,6 +140,13 @@ class CriterionPlugin:
                 "selection_id": self.selection.set_id,
                 "holdout_id": self.holdout.set_id,
                 "calibration_id": self.calibration.set_id,
+                # 集合的角色与用例：进程外的账本服务端据此重建派生依据，
+                # 不需要也不加载任何评分代码。
+                "sets": {slot: {"role": s.role, "items": list(s.items),
+                                "set_id": s.set_id, "content_key": s.content_key}
+                         for slot, s in (("selection", self.selection),
+                                         ("holdout", self.holdout),
+                                         ("calibration", self.calibration))},
                 "resolution": {str(k): list(v) for k, v in self.resolution.items()},
                 "thresholds": dict(self.thresholds),
                 "holdout_limit": self.counters.limit,
@@ -163,3 +170,84 @@ class CriterionPlugin:
         self.counters.bump(key)
         score = self.holdout.score(sample)
         return True, "确认得分 %.6f" % score
+
+
+@dataclass(frozen=True)
+class SetRef:
+    """集合的身份引用——数据化判据用，替代带评分函数的 EvalSet。"""
+
+    role: str
+    set_id: str
+    content_key: str
+
+
+@dataclass
+class DataCriterion:
+    """只由数据构成的判据（**无评分代码**）。
+
+    记录路径只需要 role_of / threshold_of / counters / 留出集身份——评分函数从不进入
+    裁决链。因此进程外的账本服务端可以只凭签名载荷重建派生依据，
+    **不需要也不加载任何评分代码**。
+    """
+
+    name: str
+    version: str
+    sets: Dict[str, Dict[str, Any]]          # 槽位 -> {role, items, set_id, content_key}
+    thresholds: Dict[str, float]
+    counters: EvalCounters
+    payload: Dict[str, Any]                   # **原样保留**签名产物里的载荷，重建指纹才一致
+
+    @classmethod
+    def from_artifact(cls, artifact: Dict[str, Any]) -> "DataCriterion":
+        """从已签名的会话产物重建。字段不齐即拒绝（fail-closed）。"""
+        crit = artifact.get("criterion") if isinstance(artifact, dict) else None
+        if not isinstance(crit, dict):
+            raise CoreError("会话产物缺 criterion")
+        payload = crit.get("payload")
+        sets = payload.get("sets") if isinstance(payload, dict) else None
+        if not isinstance(sets, dict) or set(sets) != {"selection", "holdout", "calibration"}:
+            raise CoreError("判据载荷缺三个集合")
+        for slot, s in sets.items():
+            if not isinstance(s, dict) or set(s) != {"role", "items", "set_id", "content_key"}:
+                raise CoreError("集合 %s 的字段集非法" % slot)
+        thresholds = payload.get("thresholds")
+        limit = payload.get("holdout_limit")
+        if not isinstance(thresholds, dict) or type(limit) is not int or limit < 0:
+            raise CoreError("判据载荷的阈值或确认上限非法")
+        if type(crit.get("name")) is not str or type(crit.get("version")) is not str:
+            raise CoreError("判据产物缺 name / version")
+        return cls(name=crit["name"], version=crit["version"],
+                   sets={k: dict(v) for k, v in sets.items()},
+                   thresholds=dict(thresholds),
+                   counters=EvalCounters(limit=limit),
+                   payload=dict(payload))
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "_payload_at_creation", canonical(self.payload))
+
+    def unchanged(self) -> bool:
+        """载荷自建立以来未被改。"""
+        return canonical(self.payload) == getattr(self, "_payload_at_creation", None)
+
+    @property
+    def holdout(self) -> SetRef:
+        s = self.sets["holdout"]
+        return SetRef(role=s["role"], set_id=s["set_id"], content_key=s["content_key"])
+
+    def role_of(self, set_id):
+        """集合角色查表——派生字段的来源。"""
+        if type(set_id) is not str:
+            return None
+        for s in self.sets.values():
+            if s["set_id"] == set_id:
+                return s["role"]
+        return None
+
+    def threshold_of(self, question_id):
+        return self.thresholds.get(question_id)
+
+    def as_plugin(self, source: str = "data"):
+        from . import Plugin
+        # 载荷原样返回：重建出的插件指纹必须与签名产物一致
+        return Plugin(name=self.name, version=self.version, kind="判据",
+                      payload=self.payload, source=source)

@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional
 
 from . import (Authority, CoreError, FieldNotDerived, Ledger, Pin, PinViolation,
                ToolRegistry, make_record)
-from .criterion import CriterionPlugin
+from .criterion import CriterionPlugin, DataCriterion
 from .governance import Hooks, SandboxTier
 from .judgment import FrozenJudgment, freeze
 from .trust import AnchorLog, TrustRoot
@@ -49,6 +49,9 @@ class Session:
     # 信任根：给定时判据必须与维护者签名产物一致；不给 = 本会话未验签，
     # 该状态会写进锚记录，第三方可复算（不是静默降级）。
     trust: Optional[TrustRoot] = None
+    # 挂上锚文件后，**每条记录入链即锚定**：未锚定尾部的窗口归零，
+    # 截断必须同时改写锚文件（只有第三方持有副本才能发现）。
+    anchor_log: Optional[AnchorLog] = None
 
     #: 建立后不可替换——红队证明替换 tools 会让闸门按新表放行、记录却按旧表写（C-14），
     #: 替换 criterion 让自指校验失效（A-3）。刻意绕过仍可用 object.__setattr__，
@@ -70,8 +73,8 @@ class Session:
     def __post_init__(self) -> None:
         # 鸭子类型的判据/工具表能用 as_plugin() 冒充签名产物（红队 A28/A29）：
         # 会话只接受本体，行为才与载荷绑定。
-        if type(self.criterion) is not CriterionPlugin:
-            raise CoreError("判据必须是 CriterionPlugin 本体，不得是 %s"
+        if type(self.criterion) not in (CriterionPlugin, DataCriterion):
+            raise CoreError("判据必须是 CriterionPlugin 或 DataCriterion 本体，不得是 %s"
                             % type(self.criterion).__name__)
         if type(self.tools) is not ToolRegistry:
             raise CoreError("工具表必须是 ToolRegistry 本体，不得是 %s"
@@ -130,6 +133,8 @@ class Session:
             raise CoreError("记录字段与固化判断产物不一致（question_id / choice）")
         rec = make_record(authority=self.authority, **kw)
         self.ledger.append(rec)
+        if self.anchor_log is not None:
+            self.anchor(self.anchor_log)
         return rec
 
     # ---- 单步 ----

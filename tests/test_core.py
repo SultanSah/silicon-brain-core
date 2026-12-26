@@ -17,10 +17,12 @@ from silicon_core import (  # noqa: E402
     make_comparison_record, make_genesis, make_record, make_window_record,
     parse_genesis,
 )
-from silicon_core.criterion import CriterionPlugin, EvalCounters, EvalSet  # noqa: E402
+from silicon_core.criterion import (CriterionPlugin, DataCriterion,  # noqa: E402
+                                     EvalCounters, EvalSet)
 from silicon_core.governance import Hooks, HookResult, Objection, PublicWindow, SandboxTier  # noqa: E402
 from silicon_core.judgment import Choice, Noul, Score, freeze  # noqa: E402
 from silicon_core.session import Session, run_loop  # noqa: E402
+from silicon_core.remote import RemoteSession  # noqa: E402
 from silicon_core.trust import (AnchorLog, TrustError, TrustRoot,  # noqa: E402
                                 session_artifact, sign)
 
@@ -1588,6 +1590,69 @@ def _t():
         raise AssertionError("非法下界锚被接受: %r" % (bad,))
     assert parse_genesis(make_genesis("g", 3600.0)) == {"fingerprint": "g",
                                                             "lower_bound": 3600.0}
+
+# ================================================================ v4.0：进程外账本与闸门
+
+def _remote():
+    """起一个进程外账本服务，返回 (客户端, 锚文件路径)。"""
+    c = _crit()
+    tools = _tools()
+    art = session_artifact(c, tools)
+    sig = sign(canonical(art).encode("utf-8"), _PRIV)
+    anchor = os.path.join(_KEYDIR, "remote_anchor.jsonl")
+    if os.path.exists(anchor):
+        os.remove(anchor)
+    cfg = {"genesis": make_genesis("g", 1.0), "pubkey": _PUB,
+           "gate": {"deny_tools": ["rm"]}, "anchor": anchor}
+    return RemoteSession(art, sig, cfg), anchor
+
+
+@check("【v4.0】数据化判据从签名产物重建，指纹与原判据一致")
+def _t():
+    c = _crit()
+    tools = _tools()
+    art = session_artifact(c, tools)
+    d = DataCriterion.from_artifact(art)
+    assert session_artifact(d, tools) == art, "重建后的产物与签名产物不一致"
+    assert d.role_of(c.holdout.set_id) == "确认" and d.threshold_of("q") == 0.5
+
+
+@check("【v4.0】进程外账本：记录由服务端派生，客户端没有账本与授权对象")
+def _t():
+    rs, anchor = _remote()
+    try:
+        assert not hasattr(rs, "ledger") and not hasattr(rs, "authority"), "客户端不该持有账本或授权对象"
+        out = rs.step({"type": "Choice", "question_id": "q", "options": ["甲"],
+                       "picked": "甲", "prob": 0.9},
+                      {"name": "读", "tool": "read", "step_kind": "候选比较"})
+        assert out["outcome"]["allowed"] is True and out["record"]["status"] == "完成"
+        out2 = rs.step({"type": "Choice", "question_id": "q", "options": ["删"],
+                        "picked": "删", "prob": 0.9},
+                       {"name": "删除", "tool": "rm", "step_kind": "候选比较"})
+        assert out2["outcome"]["allowed"] is False, "服务端的闸门规则没生效"
+        assert out2["record"]["status"] == "中止"
+        ok, where, n = rs.verify()
+        assert ok and where is None and n == 2, (ok, where, n)
+        entries = sum(1 for _ in open(anchor, encoding="utf-8"))
+        assert entries == 2, "每条记录后应自动锚定，实得 %d" % entries
+    finally:
+        rs.close()
+
+
+@check("【v4.0】客户端自报派生字段被服务端拒绝")
+def _t():
+    rs, _anchor = _remote()
+    try:
+        try:
+            rs.step({"type": "Choice", "question_id": "q", "options": ["甲"],
+                     "picked": "甲", "prob": 0.9},
+                    {"name": "读", "tool": "read", "step_kind": "候选比较",
+                     "status": "完成"})
+        except CoreError:
+            return
+        raise AssertionError("客户端自报的派生字段被服务端接受")
+    finally:
+        rs.close()
 
 # ================================================================ 汇总
 

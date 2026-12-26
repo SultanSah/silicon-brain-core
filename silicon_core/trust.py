@@ -44,7 +44,9 @@ def criterion_artifact(criterion: Any) -> Dict[str, Any]:
     插件代码对待——与钩子不隔离插件代码是同一条限制。
     """
     plugin = criterion.as_plugin()
-    return {"pid": plugin.pid, "payload": plugin.payload}
+    # name/version 必须随产物走：进程外的服务端要凭它重建出同一个插件指纹
+    return {"pid": plugin.pid, "name": plugin.name, "version": plugin.version,
+            "payload": plugin.payload}
 
 
 def tools_artifact(tools: Any) -> Dict[str, Any]:
