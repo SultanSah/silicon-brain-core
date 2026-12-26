@@ -6,7 +6,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from silicon_core import (Authority, CoreError, EnumViolation,
                           FieldNotDerived, Ledger, SetNotRegistered, ToolDecl,
                           ToolNotDeclared, ToolRegistry, canonical, digest,
-                          make_record, make_window_record)
+                          make_change_record, make_genesis, make_record,
+                          make_window_record)
 from silicon_core.trust import (AnchorLog, TrustError, TrustRoot,
                                 session_artifact, sign)
 from silicon_core.criterion import CriterionPlugin, EvalCounters, EvalSet
@@ -106,9 +107,11 @@ expect("留出集进选择步骤", EnumViolation,
        **base(eval_set_id=c.holdout.set_id, score=0.99, step_kind="候选比较"))
 
 # 攻击 6：窗口生效后补交反对，replay 是否检出
-led = Ledger(genesis="g")
+led = Ledger(genesis=make_genesis("g", 1.0))
 led.append(make_record(authority=auth(), gate_allowed=True, **base()))
-w = PublicWindow(("th.x",), "H1", 1.0, 0.0, ledger=led)
+led.append(make_change_record(change_hash="H1", field_path="th.x",
+                              old_value="0.5", new_value="0.9", proposed_at=0.0))
+w = PublicWindow(led, "H1")
 w.close(now=10.0)
 # 证据必须是链上「做过的事」的记录（红队 A01/A02：窗口结果与反对记录自身不能当证据）
 w.submit(Objection("th.x", "H1", "alice", "ev", led.of_kind("留痕")[0]["rec_hash"]))
@@ -156,7 +159,10 @@ expect("绕过冻结换工具表（rm 报成可逆）", TrustError, _s9.step_onc
        action={"name": "删除", "tool": "rm", "step_kind": "候选比较"})
 
 # 攻击：无证据的反对冻结窗口（零成本 DoS）
-_w = PublicWindow(("th.x",), "H1", 1.0, 0.0)
+_wled = Ledger(genesis=make_genesis("g", 1.0))
+_wled.append(make_change_record(change_hash="H1", field_path="th.x",
+                                old_value="0.5", new_value="0.9", proposed_at=0.0))
+_w = PublicWindow(_wled, "H1")
 _w.submit(Objection("th.x", "H1", "alice", "ev", ""))
 _outcome = _w.close(now=10.0)
 report("无证据反对冻结窗口", _outcome == "生效", "close=%s" % _outcome)

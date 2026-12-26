@@ -14,8 +14,9 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from silicon_core import (COMPARISON_FIELDS, OBJECTION_FIELDS,  # noqa: E402
-                          RECORD_FIELDS, WINDOW_FIELDS, _DERIVED)
+from silicon_core import (CHANGE_FIELDS, COMPARISON_FIELDS,  # noqa: E402
+                          OBJECTION_FIELDS, RECORD_FIELDS, WINDOW_FIELDS,
+                          _DERIVED)
 
 FAILS = []
 
@@ -66,6 +67,11 @@ PROVENANCE = {
     "objector": "调用方自报（反对者标识；规范不要求任何人证明自己独立）",
     "evidence_ref": "调用方自报（证据句柄）",
     "evidence_hash": "调用方自报（**须为 64 位十六进制，且必须是账本中某条记录的 rec_hash**）",
+    # 变更记录（变更入链）
+    "field_path": "调用方自报（反对：须 ∈ 本变更字段路径集合；变更：即被改的字段路径，窗口的字段集合由链上变更记录派生）",
+    "old_value": "调用方自报（字符串；新旧值相同不构成变更）",
+    "new_value": "调用方自报（字符串；新旧值相同不构成变更）",
+    "proposed_at": "调用方自报（**须是非负有限数**；窗口的开启时刻由它派生）",
 }
 
 #: 派生字段但未在 _DERIVED 中登记的（构造器内部派生，不接受外部赋值）
@@ -79,7 +85,8 @@ def is_security_relevant(name: str) -> bool:
 
 def main() -> int:
     all_fields = (set(RECORD_FIELDS) | set(COMPARISON_FIELDS)
-                  | set(WINDOW_FIELDS) | set(OBJECTION_FIELDS))
+                  | set(WINDOW_FIELDS) | set(OBJECTION_FIELDS)
+                  | set(CHANGE_FIELDS))
 
     # 1) 每个字段必须登记来源
     undeclared = sorted(all_fields - set(PROVENANCE))
@@ -118,7 +125,8 @@ def main() -> int:
     for kind, fields in (("裁决留痕", RECORD_FIELDS),
                          ("候选比较记录", COMPARISON_FIELDS),
                          ("窗口结果记录", WINDOW_FIELDS),
-                         ("反对记录", OBJECTION_FIELDS)):
+                         ("反对记录", OBJECTION_FIELDS),
+                         ("变更记录", CHANGE_FIELDS)):
         print("\n[%s]" % kind)
         for f in fields:
             prov = PROVENANCE.get(f, "**未登记**")

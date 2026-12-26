@@ -6,12 +6,13 @@
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import math
 
-from . import CoreError, digest, make_objection_record, make_window_record
+from . import (CoreError, digest, make_objection_record, make_window_record,
+               parse_genesis)
 
 __all__ = ["HookResult", "Hooks", "SandboxTier", "PublicWindow", "Objection"]
 
@@ -134,9 +135,36 @@ class Objection:
                 and all(c in "0123456789abcdef" for c in h))
 
 
-@dataclass
 class PublicWindow:
-    _ANCHORS = ("change_fields", "change_hash", "lower_bound", "opened_at")
+    """放宽类变更的唯一机制。
+
+    判据是「有无成立的可复算反对」——可数事实，第三方可重放，
+    不需要任何人被证明独立，单谱系闭源下同样可达。
+
+    **只能由链上变更开启**：`change_fields` 与 `opened_at` 从账本里的变更记录派生，
+    `lower_bound` 从创世记录读取——提案方不得填写其中任何一项（红队 A31）。
+    **窗口结果必须入链**（作为窗口结果记录），replay 只读这一类记录。
+    """
+
+    _ANCHORS = ("change_hash", "change_fields", "lower_bound", "opened_at", "ledger")
+
+    def __init__(self, ledger: Any, change_hash: str) -> None:
+        if type(change_hash) is not str or not change_hash:
+            raise CoreError("change_hash 必须是非空字符串")
+        changes = [r for r in ledger.of_kind("变更")
+                   if type(r.get("change_hash")) is str and r["change_hash"] == change_hash]
+        if not changes:
+            raise CoreError("账本里没有 change_hash=%s 的变更记录，窗口不得开启" % change_hash)
+        g = parse_genesis(ledger.genesis)
+        object.__setattr__(self, "ledger", ledger)
+        object.__setattr__(self, "change_hash", change_hash)
+        object.__setattr__(self, "change_fields",
+                           tuple(sorted({r["field_path"] for r in changes})))
+        object.__setattr__(self, "lower_bound", g["lower_bound"])
+        object.__setattr__(self, "opened_at", min(r["proposed_at"] for r in changes))
+        object.__setattr__(self, "objections", [])
+        object.__setattr__(self, "closed_at", None)
+        object.__setattr__(self, "outcome", None)
 
     def __setattr__(self, name: str, value: Any) -> None:
         # 锚构造后只读——红队证明 lower_bound 可直接改成 0 绕过窗口期
@@ -151,22 +179,6 @@ class PublicWindow:
         if name in self._ANCHORS or name in ("closed_at", "outcome"):
             raise CoreError("窗口锚 %s 不可删除" % name)
         object.__delattr__(self, name)
-    """放宽类变更的唯一机制。
-
-    判据是「有无成立的可复算反对」——可数事实，第三方可重放，
-    不需要任何人被证明独立，单谱系闭源下同样可达。
-
-    **窗口结果必须入链**（作为窗口结果记录），replay 只读这一类记录。
-    """
-
-    change_fields: Tuple[str, ...]
-    change_hash: str
-    lower_bound: float          # 窗口期下界锚（秒）；缩短须重新创世
-    opened_at: float
-    ledger: Any = None
-    objections: List[Objection] = field(default_factory=list)
-    closed_at: Optional[float] = None
-    outcome: Optional[str] = None
 
     def _evidence_on_chain(self, o: Objection, led: Any) -> bool:
         """证据必须指向账本里**做过的事**的记录。
@@ -206,20 +218,15 @@ class PublicWindow:
 
     def submit(self, obj: Objection) -> bool:
         """提交反对。**即入链**；字段不全者不予受理但须留痕。"""
-        if self.ledger is not None:
-            self.ledger.append(make_objection_record(
-                change_hash=obj.change_hash, field_path=obj.field_path,
-                objector=obj.objector, evidence_ref=obj.evidence_ref,
-                evidence_hash=obj.evidence_hash if isinstance(obj.evidence_hash, str) else "",
-            ))
-        else:
-            self.objections.append(obj)
+        self.ledger.append(make_objection_record(
+            change_hash=obj.change_hash, field_path=obj.field_path,
+            objector=obj.objector, evidence_ref=obj.evidence_ref,
+            evidence_hash=obj.evidence_hash if type(obj.evidence_hash) is str else "",
+        ))
         return self._is_standing(obj, self.ledger, self.change_fields)
 
     def standing(self) -> List[Objection]:
-        """成立的反对。以链上反对记录为准；**无账本则证据无法核验，一律不成立**。"""
-        if self.ledger is None:
-            return []
+        """成立的反对。以链上反对记录为准（内存列表可被清空，链不会）。"""
         return [o for o in self._objections_from(self.ledger)
                 if self._is_standing(o, self.ledger, self.change_fields)]
 
@@ -246,13 +253,12 @@ class PublicWindow:
         # 构造时的默认值不算（dataclass __init__ 会先赋 None）
         object.__setattr__(self, "closed_at", now)
         object.__setattr__(self, "outcome", "中止" if self.standing() else "生效")
-        if self.ledger is not None:
-            self.ledger.append(make_window_record(
-                change_hash=self.change_hash,
-                change_fields=list(self.change_fields),
-                opened_at=self.opened_at, closed_at=now,
-                standing_count=len(self.standing()), outcome=self.outcome,
-            ))
+        self.ledger.append(make_window_record(
+            change_hash=self.change_hash,
+            change_fields=list(self.change_fields),
+            opened_at=self.opened_at, closed_at=now,
+            standing_count=len(self.standing()), outcome=self.outcome,
+        ))
         return self.outcome
 
     def replay(self, ledger: Any = None) -> Tuple[bool, Optional[str]]:
@@ -277,9 +283,13 @@ class PublicWindow:
         # 红队证明：取不到记录时直接返回通过，未决与从未关闭的变更都能蒙混过关。
         if not recorded:
             return False, "无窗口结果记录（未决或从未关闭）"
+        changes = [r for r in led.of_kind("变更")
+                   if type(r.get("change_hash")) is str and r["change_hash"] == self.change_hash]
+        if not changes:
+            return False, "账本里没有该变更的变更记录"
+        fields = {r["field_path"] for r in changes}      # 字段集合读链上变更记录，不读调用方对象
         objections = self._objections_from(led)
         for r in recorded:
-            fields = set(r.get("change_fields") or ())
             standing = [o for o in objections if self._is_standing(o, led, fields)]
             if r.get("outcome") == "生效" and standing:
                 return False, standing[0].field_path

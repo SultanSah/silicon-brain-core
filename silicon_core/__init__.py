@@ -21,9 +21,11 @@ __all__ = [
     "EnumViolation", "PinViolation", "SetNotRegistered", "ToolNotDeclared",
     "STEP_KINDS", "QUESTION_TYPES", "EVAL_ROLES", "PLUGIN_KINDS", "TOOL_RISKS",
     "RECORD_FIELDS", "COMPARISON_FIELDS", "WINDOW_FIELDS", "OBJECTION_FIELDS",
+    "CHANGE_FIELDS", "GENESIS_FIELDS",
     "ToolDecl", "ToolRegistry",
     "make_record", "make_comparison_record", "make_window_record",
-    "make_objection_record", "Authority",
+    "make_objection_record", "make_change_record", "make_genesis", "parse_genesis",
+    "Authority",
     "Ledger", "Plugin", "PluginRegistry", "Pin",
 ]
 
@@ -172,6 +174,14 @@ WINDOW_FIELDS = (
 OBJECTION_FIELDS = (
     "change_hash", "field_path", "objector", "evidence_ref", "evidence_hash",
 )
+
+#: 变更记录必填字段（第三条 step 1：变更以字段路径＋新旧值结构化入链）。
+CHANGE_FIELDS = (
+    "change_hash", "field_path", "old_value", "new_value", "proposed_at",
+)
+
+#: 创世记录字段：谱系指纹 ＋ 窗口期下界锚（秒）。缩短下界锚须重新创世。
+GENESIS_FIELDS = ("fingerprint", "lower_bound")
 
 #: 派生字段——外部赋值即拒绝。
 _DERIVED = frozenset({"eval_set_role", "is_risky", "status"})
@@ -371,6 +381,69 @@ def make_window_record(**kw: Any) -> Dict[str, Any]:
     return rec
 
 
+def _no_dup_pairs(pairs):
+    """重复键的 JSON 语义歧义（json.loads 取后者）——导入与复算一律拒绝。"""
+    keys = [k for k, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise CoreError("JSON 含重复键，语义歧义，拒绝解析")
+    return dict(pairs)
+
+
+def make_genesis(fingerprint: str, lower_bound: float) -> str:
+    """创世记录（规范 JSON 字符串）：谱系指纹 ＋ 窗口期下界锚。
+
+    窗口期下界锚**只在创世记录里登记**；缩短它必须重新创世。
+    公开窗口从创世记录读取下界锚，提案方不得自带（红队 A31）。
+    """
+    if type(fingerprint) is not str or not fingerprint:
+        raise CoreError("创世指纹必须是非空字符串")
+    if not _finite_nonneg(lower_bound):
+        raise CoreError("窗口期下界锚必须是非负有限数，实得 %r" % (lower_bound,))
+    return canonical({"fingerprint": fingerprint, "lower_bound": float(lower_bound)})
+
+
+def parse_genesis(genesis: str) -> Dict[str, Any]:
+    """解析创世记录。**非结构化创世记录一律拒绝**——没有下界锚就没有窗口机制。"""
+    if type(genesis) is not str:
+        raise CoreError("创世记录必须是字符串")
+    try:
+        data = json.loads(genesis, object_pairs_hook=_no_dup_pairs)
+    except ValueError:
+        raise CoreError("创世记录不是 JSON：窗口机制要求结构化创世记录")
+    if not isinstance(data, dict) or set(data) != set(GENESIS_FIELDS):
+        raise CoreError("创世记录字段集必须是 %s" % (GENESIS_FIELDS,))
+    if type(data["fingerprint"]) is not str or not data["fingerprint"]:
+        raise CoreError("创世指纹必须是非空字符串")
+    if not _finite_nonneg(data["lower_bound"]):
+        raise CoreError("窗口期下界锚必须是非负有限数")
+    return {"fingerprint": data["fingerprint"], "lower_bound": float(data["lower_bound"])}
+
+
+def _finite_nonneg(v: Any) -> bool:
+    """非 bool 的非负有限数（NaN / inf / bool 一律拒绝）。"""
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return False
+    return v == v and v not in (float("inf"), float("-inf")) and v >= 0
+
+
+def make_change_record(**kw: Any) -> Dict[str, Any]:
+    """构造一条变更记录。一次变更 ＝ 同一 change_hash 下的一组字段路径记录。
+
+    新旧值相同不构成变更；值一律用字符串，避免类型混淆。
+    """
+    _check_supplied(kw, CHANGE_FIELDS)
+    rec = dict(kw)
+    for k in ("change_hash", "field_path", "old_value", "new_value"):
+        if type(rec[k]) is not str:
+            raise EnumViolation("%s 必须是字符串，实得 %s" % (k, type(rec[k]).__name__))
+    if rec["old_value"] == rec["new_value"]:
+        raise EnumViolation("变更记录的新旧值相同，不构成变更")
+    if not _finite_nonneg(rec["proposed_at"]):
+        raise EnumViolation("proposed_at 必须是非负有限数")
+    rec["rec_hash"] = digest({k: v for k, v in rec.items() if k != "rec_hash"})
+    return rec
+
+
 def make_objection_record(**kw: Any) -> Dict[str, Any]:
     """构造一条反对记录。字段齐备才写得进去；无证据的反对也须留痕。
 
@@ -403,7 +476,8 @@ class Ledger:
 
     #: 三类记录的封闭字段集。append 入口必须精确匹配其一。
     _KINDS = (("留痕", RECORD_FIELDS), ("候选比较", COMPARISON_FIELDS),
-              ("窗口", WINDOW_FIELDS), ("反对", OBJECTION_FIELDS))
+              ("窗口", WINDOW_FIELDS), ("反对", OBJECTION_FIELDS),
+              ("变更", CHANGE_FIELDS))
 
     def append(self, record: Dict[str, Any]) -> str:
         if "rec_hash" not in record:
@@ -445,6 +519,11 @@ class Ledger:
                     make_window_record(**body)
                 except CoreError:
                     return False, i
+            if set(body) == set(CHANGE_FIELDS):
+                try:
+                    make_change_record(**body)
+                except CoreError:
+                    return False, i
             if digest(body) != e.get("rec_hash"):
                 return False, i
             expect = digest({"prev": prev, "rec": e["rec_hash"]})
@@ -459,7 +538,8 @@ class Ledger:
     def of_kind(self, kind: str) -> List[Dict[str, Any]]:
         """按记录种类筛选。种类由字段集区分，不靠额外标记字段。"""
         fields = {"留痕": RECORD_FIELDS, "候选比较": COMPARISON_FIELDS,
-                  "窗口": WINDOW_FIELDS, "反对": OBJECTION_FIELDS}[kind]
+                  "窗口": WINDOW_FIELDS, "反对": OBJECTION_FIELDS,
+                  "变更": CHANGE_FIELDS}[kind]
         return [r for r in self.records
                 if {k for k in r if k not in self._CHAIN_KEYS} == set(fields)]
 
@@ -473,15 +553,8 @@ class Ledger:
 
         导入的账本用前必须 verify()；未校验的账本只能当数据看。
         """
-        def _no_dup(pairs):
-            # 重复键的 JSON 语义歧义（json.loads 取后者），第三方复算必须拒绝
-            keys = [k for k, _ in pairs]
-            if len(keys) != len(set(keys)):
-                raise CoreError("账本 JSON 含重复键，语义歧义，拒绝导入")
-            return dict(pairs)
-
         try:
-            data = json.loads(text, object_pairs_hook=_no_dup)
+            data = json.loads(text, object_pairs_hook=_no_dup_pairs)
         except ValueError as exc:
             raise CoreError("账本 JSON 无法解析: %s" % exc)
         if not isinstance(data, dict) or "genesis" not in data or "records" not in data:

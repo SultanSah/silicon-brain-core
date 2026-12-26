@@ -13,8 +13,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from silicon_core import (  # noqa: E402
     Authority, CoreError, EnumViolation, FieldMissing, FieldNotDerived, Ledger,
     Pin, PinViolation, Plugin, PluginRegistry, SetNotRegistered, STEP_KINDS,
-    ToolDecl, ToolNotDeclared, ToolRegistry, digest, make_comparison_record,
-    make_record, make_window_record,
+    ToolDecl, ToolNotDeclared, ToolRegistry, digest, make_change_record,
+    make_comparison_record, make_genesis, make_record, make_window_record,
+    parse_genesis,
 )
 from silicon_core.criterion import CriterionPlugin, EvalCounters, EvalSet  # noqa: E402
 from silicon_core.governance import Hooks, HookResult, Objection, PublicWindow, SandboxTier  # noqa: E402
@@ -89,6 +90,26 @@ def _mk(criterion=None, tools=None, gate_allowed=True, **over):
     """构造一条合法记录（默认 gate 放行）。"""
     return make_record(authority=_auth(criterion, tools),
                        gate_allowed=gate_allowed, **_rec(**over))
+
+
+def _ev_ledger(lower_bound=1.0):
+    """带一条留痕记录的结构化账本——反对的证据必须是链上某条记录的 rec_hash。"""
+    led = Ledger(genesis=make_genesis("g", lower_bound))
+    rec = _mk()
+    led.append(rec)
+    return led, rec["rec_hash"]
+
+
+def _window(led=None, change_hash="H1", fields=("th.x",), lower_bound=1.0,
+            opened_at=0.0):
+    """按 v3.0 机制开启窗口：创世记录登记下界锚，变更记录入链，锚全部由链派生。"""
+    if led is None:
+        led = Ledger(genesis=make_genesis("g", lower_bound))
+    for fp in fields:
+        led.append(make_change_record(change_hash=change_hash, field_path=fp,
+                                      old_value="0.5", new_value="0.9",
+                                      proposed_at=opened_at))
+    return PublicWindow(led, change_hash)
 
 
 # ================================================================ 记录
@@ -262,35 +283,34 @@ def _t():
 
 @check("【攻击】replay 对无窗口记录必须 fail-closed")
 def _t():
-    led = Ledger(genesis="g")
-    w = PublicWindow(("th.x",), "H9", 1.0, 0.0, ledger=led)
+    w = _window(change_hash="H9")
     ok, where = w.replay()   # 窗口从未关闭 → 账本里没有窗口结果记录
     assert ok is False, (ok, where)
 
 
 @check("【攻击】别的变更的反对不得中止本变更")
 def _t():
-    w = PublicWindow(("th.x",), "H1", 1.0, 0.0)
-    o = Objection("th.x", "别的变更", "alice", "ev", "a" * 64)
+    led, ev = _ev_ledger()
+    w = _window(led, change_hash="H1")
+    o = Objection("th.x", "别的变更", "alice", "ev", ev)
     assert w.submit(o) is False
     assert w.close(now=10.0) == "生效"
 
 
 @check("【攻击】证据哈希必须形如哈希")
 def _t():
-    w = PublicWindow(("th.x",), "H1", 1.0, 0.0)
+    w = _window()
     o = Objection("th.x", "H1", "alice", "ev", "not-a-hash")
     assert w.submit(o) is False
 
 
 @check("【攻击】窗口下界锚为 NaN 不得绕过窗口期")
 def _t():
-    w = PublicWindow(("th.x",), "H1", float("nan"), 0.0)
     try:
-        w.close(now=10.0)
+        make_genesis("g", float("nan"))     # 下界锚只能来自创世记录，NaN 在那里就被拒
     except CoreError:
         return
-    raise AssertionError("NaN 下界锚绕过了窗口期")
+    raise AssertionError("NaN 下界锚被创世记录接受")
 
 
 @check("【攻击】is_risky 缺失或非 bool → 钩子 fail-closed")
@@ -330,7 +350,7 @@ def _t():
 
 @check("【攻击】窗口锚构造后不可修改")
 def _t():
-    w = PublicWindow(("th.x",), "H1", 100.0, 0.0)
+    w = _window(lower_bound=100.0)
     try:
         w.lower_bound = 0.0
     except CoreError:
@@ -507,18 +527,10 @@ def _t():
 # ================================================================ 公开窗口
 
 
-def _ev_ledger():
-    """带一条记录的账本——反对的证据必须是链上某条记录的 rec_hash（红队 D5）。"""
-    led = Ledger(genesis="g")
-    rec = _mk()
-    led.append(rec)
-    return led, rec["rec_hash"]
-
-
 @check("成立反对 → 自动中止")
 def _t():
     led, ev = _ev_ledger()
-    w = PublicWindow(("th.x",), "h", 1.0, 0.0, ledger=led)
+    w = _window(led, change_hash="h")
     assert w.submit(Objection("th.x", "h", "alice", "ev", ev)) is True
     assert w.close(now=10.0) == "中止"
 
@@ -526,7 +538,7 @@ def _t():
 @check("结构不全的反对 → 不予受理但须入链留痕，不冻结")
 def _t():
     led, ev = _ev_ledger()
-    w = PublicWindow(("th.x",), "h", 1.0, 0.0, ledger=led)
+    w = _window(led, change_hash="h")
     assert w.submit(Objection("", "h", "alice", "ev", ev)) is False
     assert len(led.of_kind("反对")) == 1, "不予受理的反对也必须入链留痕"
     assert w.close(now=10.0) == "生效", "结构不全的反对不应冻结窗口"
@@ -535,14 +547,14 @@ def _t():
 @check("字段路径不在变更集合内 → 不成立")
 def _t():
     led, ev = _ev_ledger()
-    w = PublicWindow(("th.x",), "h", 1.0, 0.0, ledger=led)
+    w = _window(led, change_hash="h")
     assert w.submit(Objection("th.y", "h", "alice", "ev", ev)) is False
     assert w.close(now=10.0) == "生效"
 
 
 @check("窗口期未满不得关闭")
 def _t():
-    w = PublicWindow(("th.x",), "h", 100.0, 0.0)
+    w = _window(lower_bound=100.0)
     try:
         w.close(now=1.0)
     except Exception:
@@ -552,7 +564,7 @@ def _t():
 
 @check("【红队 B-7】无证据的反对不得冻结窗口（零成本 DoS）")
 def _t():
-    w = PublicWindow(("th.x",), "h", 1.0, 0.0)
+    w = _window()
     assert w.submit(Objection("th.x", "h", "alice", "ev", "")) is False
     assert w.close(now=10.0) == "生效", "无证据的反对仍能冻结窗口"
 
@@ -560,7 +572,7 @@ def _t():
 @check("【攻击】窗口结果入链，replay 能检出漏检")
 def _t():
     led, ev = _ev_ledger()
-    w = PublicWindow(("th.x",), "H1", 1.0, 0.0, ledger=led)
+    w = _window(led, change_hash="H1")
     assert w.close(now=10.0) == "生效"
     assert len(led.of_kind("窗口")) == 1, "窗口结果未入链"
     # 事后出现成立反对（证据指向链上「做过的事」的记录）→ replay 必须检出
@@ -1171,18 +1183,18 @@ def _t():
 @check("【红队 C9/B5】反对即入链：清空内存列表无效，重建对象也能检出")
 def _t():
     led, ev = _ev_ledger()
-    w = PublicWindow(("th.x",), "H1", 1.0, 0.0, ledger=led)
+    w = _window(led, change_hash="H1")
     assert w.submit(Objection("th.x", "H1", "alice", "ev", ev)) is True
     w.objections.clear()                      # 攻击者清空内存列表
     assert len(w.standing()) == 1, "反对已入链，清空内存列表无效"
-    w2 = PublicWindow(("th.x",), "H1", 1.0, 0.0, ledger=led)
+    w2 = PublicWindow(led, "H1")              # 重建对象：锚全部由链派生
     assert len(w2.standing()) == 1, "重建窗口对象也应从链上检出反对"
 
 
 @check("【红队 D5】证据哈希不在链上 → 反对不成立")
 def _t():
     led, _ev = _ev_ledger()
-    w = PublicWindow(("th.x",), "H1", 1.0, 0.0, ledger=led)
+    w = _window(led, change_hash="H1")
     assert w.submit(Objection("th.x", "H1", "alice", "ev", "a" * 64)) is False
     assert w.close(now=10.0) == "生效"
 
@@ -1396,8 +1408,8 @@ def _t():
 
 @check("【红队 A01/A02】反对记录与窗口结果记录自身不能当证据")
 def _t():
-    led = Ledger(genesis="g")
-    w = PublicWindow(("th.x",), "H1", 1.0, 0.0, ledger=led)
+    w = _window()
+    led = w.ledger
     w.close(now=10.0)
     win_hash = led.of_kind("窗口")[0]["rec_hash"]
     assert w.submit(Objection("th.x", "H1", "alice", "ev", win_hash)) is False
@@ -1406,17 +1418,23 @@ def _t():
         assert w.submit(Objection("th.x", "H1", "alice", "ev", obj_hash)) is False
 
 
-@check("【红队 A03/A04】replay 只认传入账本：置空 ledger 或缩小字段集都无效")
+@check("【红队 A03/A04】账本不可置空，字段集合由链决定")
 def _t():
     led, ev = _ev_ledger()
-    w = PublicWindow(("th.x",), "H1", 1.0, 0.0, ledger=led)
+    w = _window(led, change_hash="H1")
     assert w.close(now=10.0) == "生效"
     w.submit(Objection("th.x", "H1", "alice", "ev", ev))
-    w.ledger = None                      # 攻击者置空窗口的账本
-    ok, where = w.replay(led)            # 传入原账本 → 仍须检出
+    try:
+        w.ledger = None                  # 攻击者置空窗口的账本
+    except CoreError:
+        pass
+    else:
+        raise AssertionError("窗口的账本竟然被置空")
+    ok, where = w.replay(led)
     assert ok is False and where == "th.x", (ok, where)
-    w2 = PublicWindow(("别的字段",), "H1", 1.0, 0.0, ledger=led)
-    ok2, _ = w2.replay(led)              # 缩小 change_fields 也无效
+    w2 = PublicWindow(led, "H1")         # 重建对象：字段集合来自链上变更记录
+    assert w2.change_fields == ("th.x",), w2.change_fields
+    ok2, _ = w2.replay(led)
     assert ok2 is False, ok2
 
 
@@ -1511,6 +1529,65 @@ def _t():
     except TrustError:
         return
     raise AssertionError("含重复键的锚文件被接受")
+
+# ================================================================ v3.0：变更入链与创世记录
+
+@check("【v3.0】变更记录：新旧值相同或类型非法必须被拒")
+def _t():
+    for over in (dict(old_value="0.5", new_value="0.5"),
+                 dict(old_value=0.5, new_value="0.9"),
+                 dict(proposed_at=float("nan"))):
+        base = dict(change_hash="H1", field_path="th.x", old_value="0.5",
+                    new_value="0.9", proposed_at=0.0)
+        base.update(over)
+        try:
+            make_change_record(**base)
+        except EnumViolation:
+            continue
+        raise AssertionError("非法变更记录被接受: %r" % (over,))
+
+
+@check("【v3.0/A31】窗口只能由链上变更开启；非结构化创世不得开窗口")
+def _t():
+    led = Ledger(genesis=make_genesis("g", 1.0))
+    try:
+        PublicWindow(led, "H1")
+    except CoreError:
+        pass
+    else:
+        raise AssertionError("没有变更记录也能开启窗口")
+    led2 = Ledger(genesis="g")            # 老式纯指纹创世
+    led2.append(make_change_record(change_hash="H1", field_path="th.x",
+                                   old_value="0.5", new_value="0.9", proposed_at=0.0))
+    try:
+        PublicWindow(led2, "H1")
+    except CoreError:
+        return
+    raise AssertionError("非结构化创世记录也能开启窗口")
+
+
+@check("【v3.0】窗口锚全部由链派生：字段集合、入链时刻、下界锚")
+def _t():
+    led = Ledger(genesis=make_genesis("g", 7200.0))
+    led.append(make_change_record(change_hash="H1", field_path="th.x",
+                                  old_value="0.5", new_value="0.9", proposed_at=5.0))
+    led.append(make_change_record(change_hash="H1", field_path="th.y",
+                                  old_value="a", new_value="b", proposed_at=3.0))
+    w = PublicWindow(led, "H1")
+    assert w.change_fields == ("th.x", "th.y"), w.change_fields
+    assert w.lower_bound == 7200.0 and w.opened_at == 3.0, (w.lower_bound, w.opened_at)
+
+
+@check("【v3.0】创世记录：下界锚必须是非负有限数，且可往返解析")
+def _t():
+    for bad in (float("nan"), float("inf"), -1.0, True, "1.0"):
+        try:
+            make_genesis("g", bad)
+        except CoreError:
+            continue
+        raise AssertionError("非法下界锚被接受: %r" % (bad,))
+    assert parse_genesis(make_genesis("g", 3600.0)) == {"fingerprint": "g",
+                                                            "lower_bound": 3600.0}
 
 # ================================================================ 汇总
 
