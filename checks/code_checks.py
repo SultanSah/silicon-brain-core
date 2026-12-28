@@ -48,7 +48,9 @@ def _c_enum_single_source(root):
     enums = {"STEP_KINDS": "silicon_core/__init__.py",
              "QUESTION_TYPES": "silicon_core/__init__.py",
              "EVAL_ROLES": "silicon_core/__init__.py",
-             "PLUGIN_KINDS": "silicon_core/__init__.py"}
+             "PLUGIN_KINDS": "silicon_core/__init__.py",
+             "TOOL_RISKS": "silicon_core/__init__.py",
+             "CLASS_A_PATHS": "silicon_core/__init__.py"}
     for path in _walk(root):
         tree = _parse(path)
         rel = os.path.relpath(path, root).replace(os.sep, "/")
@@ -84,7 +86,8 @@ def _c_field_sets_match(root):
     sys.path.insert(0, root)
     try:
         from silicon_core import (CHANGE_FIELDS, COMPARISON_FIELDS,  # noqa
-                                  OBJECTION_FIELDS, RECORD_FIELDS,
+                                  OBJECTION_FIELDS, OBSERVATION_FIELDS,
+                                  RECORD_FIELDS, TERMINATION_FIELDS,
                                   WINDOW_FIELDS, _DERIVED)
     except Exception as exc:  # noqa: BLE001
         FAILS.append("无法导入字段集: %s" % exc)
@@ -101,7 +104,9 @@ def _c_field_sets_match(root):
              ("候选比较", set(COMPARISON_FIELDS)),
              ("窗口", set(WINDOW_FIELDS)),
              ("反对", set(OBJECTION_FIELDS)),
-             ("变更", set(CHANGE_FIELDS))]
+             ("变更", set(CHANGE_FIELDS)),
+             ("观测", set(OBSERVATION_FIELDS)),
+             ("终止", set(TERMINATION_FIELDS))]
     for i in range(len(named)):
         for j in range(len(named)):
             if i == j:

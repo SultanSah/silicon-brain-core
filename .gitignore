@@ -2,3 +2,6 @@ __pycache__/
 *.py[cod]
 .venv/
 _lo/
+*.db
+*.db-wal
+*.db-shm

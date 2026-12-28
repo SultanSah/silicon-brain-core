@@ -6,10 +6,13 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from silicon_core import (Authority, CoreError, EnumViolation,
                           FieldNotDerived, Ledger, SetNotRegistered, ToolDecl,
                           ToolNotDeclared, ToolRegistry, canonical, digest,
-                          make_change_record, make_genesis, make_record,
+                          make_change_record, make_genesis,
+                          make_observation_record, make_record,
                           make_window_record)
-from silicon_core.trust import (AnchorLog, TrustError, TrustRoot,
-                                session_artifact, sign)
+from silicon_core.trust import (AnchorLog, HoldoutCounterLog, TrustError,
+                                TrustRoot, find_openssl, session_artifact, sign)
+from silicon_core.remote import RemoteSession
+from silicon_world.memory import ImmuneImprint
 from silicon_core.criterion import CriterionPlugin, EvalCounters, EvalSet
 from silicon_core.governance import Hooks, HookResult, Objection, PublicWindow
 from silicon_core.judgment import Choice
@@ -122,9 +125,10 @@ report("事后补交反对的漏检", not ok, "replay ok=%s where=%s" % (ok, whe
 # 攻击 7：会话中途换掉判据对象（指纹不变、评分函数不同）
 _kd = tempfile.mkdtemp()
 _priv, _pub = os.path.join(_kd, "k.pem"), os.path.join(_kd, "k.pub")
-subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", _priv],
+_ossl = find_openssl()
+subprocess.run([_ossl, "genpkey", "-algorithm", "ed25519", "-out", _priv],
                check=True, capture_output=True)
-subprocess.run(["openssl", "pkey", "-in", _priv, "-pubout", "-out", _pub],
+subprocess.run([_ossl, "pkey", "-in", _priv, "-pubout", "-out", _pub],
                check=True, capture_output=True)
 _c = crit()
 _t = tools()
@@ -191,6 +195,63 @@ _chain_ok = _led2.verify()[0]
 _ok2, _why2 = _log2.verify(_led2)
 report("重写尾部并重算（链自校验%s）" % ("通过" if _chain_ok else "未通过"),
        not _ok2, "锚 verify ok=%s why=%s" % (_ok2, _why2))
+
+# 攻击 10（v4.1）：预测与观测状态哈希不同却自报零误差
+expect("伪造零预测误差（哈希不等报 error=0）", EnumViolation,
+       make_observation_record,
+       action_rec_hash="a" * 64, prior_state_hash="1" * 64,
+       predicted_state_hash="2" * 64, observed_state_hash="3" * 64,
+       prediction_error=0.0, exec_ok=True, observed_at=1.0)
+
+# 攻击 11（v4.1）：跨重新创世 + 换新账本 + 改名试图重置留出集确认计数
+_clog = HoldoutCounterLog(os.path.join(_kd, "probe_counters.jsonl"))
+_pc1 = CriterionPlugin(
+    name="c1", version="1.0",
+    selection=EvalSet("s1", "择优", ("a",), lambda s: 0.0),
+    holdout=EvalSet("h1", "确认", ("hold-x",), lambda s: 0.0),
+    calibration=EvalSet("k1", "标定", ("c1",), lambda s: 0.0),
+    thresholds={"q": 0.5}, counters=EvalCounters(limit=1),
+)
+_ps1 = Session("ps1", _pc1, Ledger(genesis=make_genesis("g-old", 1.0)),
+               tools(), Hooks(), counter_log=_clog)
+_ps1.step_once(judgment=Choice("q", ("甲",), "甲", 0.9),
+               action={"name": "确1", "tool": "read", "eval_set_id": _pc1.holdout.set_id,
+                       "score": 0.9, "step_kind": "一次性确认"})
+_pc2 = CriterionPlugin(
+    name="c2", version="2.0",
+    selection=EvalSet("s2", "择优", ("a",), lambda s: 0.0),
+    holdout=EvalSet("h-renamed", "确认", ("hold-x",), lambda s: 0.0),
+    calibration=EvalSet("k2", "标定", ("c1",), lambda s: 0.0),
+    thresholds={"q": 0.5}, counters=EvalCounters(limit=1),
+)
+_ps2 = Session("ps2", _pc2, Ledger(genesis=make_genesis("g-new", 1.0)),
+               tools(), Hooks(), counter_log=_clog)
+expect("跨重新创世重置留出集计数", CoreError, _ps2.step_once,
+       judgment=Choice("q", ("甲",), "甲", 0.9),
+       action={"name": "确2", "tool": "read", "eval_set_id": _pc2.holdout.set_id,
+               "score": 0.9, "step_kind": "一次性确认"})
+
+# 攻击 12（v4.1）：谱系终止后试图继续裁决写入
+_ts = Session("ts", crit(), Ledger(genesis=make_genesis("g-term", 1.0)), tools(), Hooks())
+_ts.terminate(termination_id="pt1", reason="封存", triggered_by="op",
+              class_a_path="外部终止", terminated_at=1.0)
+expect("终止后继续写入裁决", CoreError, _ts.step_once,
+       judgment=Choice("q", ("甲",), "甲", 0.9),
+       action={"name": "越权", "tool": "read", "step_kind": "候选比较"})
+
+# 攻击 13（v4.1）：客户端试图向运维方锁定配置的服务端发送 op="config" 替换公钥
+_rs = RemoteSession(_art, sign(canonical(_art).encode("utf-8"), _priv),
+                    {"genesis": make_genesis("g-r", 1.0), "pubkey": _pub,
+                     "gate": {"deny_tools": ["rm"]}})
+try:
+    expect("客户端覆盖进程外服务端锁定配置", CoreError, _rs._req,
+           {"op": "config", "config": {"genesis": "fake", "pubkey": _pub}})
+finally:
+    _rs.close()
+
+# 攻击 14（L2 记忆层）：免疫印记试图污染留出集
+expect("免疫印记污染留出集", EnumViolation, ImmuneImprint,
+       "imp-evil", "a" * 64, "b" * 64, 0.9, "drift", "确认")
 # 假阳性计数：抛了异常但不是目标守卫的，也算失败
 print("\n拦住 %d / %d（假阳性与得逞都算失败）" % (blocked, total))
 sys.exit(0 if blocked == total else 1)

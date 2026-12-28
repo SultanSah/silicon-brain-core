@@ -11,20 +11,24 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from silicon_core import (  # noqa: E402
-    Authority, CoreError, EnumViolation, FieldMissing, FieldNotDerived, Ledger,
-    Pin, PinViolation, Plugin, PluginRegistry, SetNotRegistered, STEP_KINDS,
-    ToolDecl, ToolNotDeclared, ToolRegistry, digest, make_change_record,
-    make_comparison_record, make_genesis, make_record, make_window_record,
-    parse_genesis,
+    Authority, CLASS_A_PATHS, CoreError, EnumViolation, FieldMissing,
+    FieldNotDerived, Ledger, Pin, PinViolation, Plugin, PluginRegistry,
+    SetNotRegistered, STEP_KINDS, ToolDecl, ToolNotDeclared, ToolRegistry,
+    digest, make_change_record, make_comparison_record, make_genesis,
+    make_observation_record, make_record, make_termination_record,
+    make_window_record, parse_genesis,
 )
 from silicon_core.criterion import (CriterionPlugin, DataCriterion,  # noqa: E402
                                      EvalCounters, EvalSet)
-from silicon_core.governance import Hooks, HookResult, Objection, PublicWindow, SandboxTier  # noqa: E402
+from silicon_core.governance import (BudgetGuard, Hooks, HookResult,  # noqa: E402
+                                     Objection, PublicWindow, SandboxTier,
+                                     compose_hooks)
 from silicon_core.judgment import Choice, Noul, Score, freeze  # noqa: E402
 from silicon_core.session import Session, run_loop  # noqa: E402
-from silicon_core.remote import RemoteSession  # noqa: E402
-from silicon_core.trust import (AnchorLog, TrustError, TrustRoot,  # noqa: E402
-                                session_artifact, sign)
+from silicon_core.storage import SQLiteLedgerStore  # noqa: E402
+from silicon_core.remote import RemoteSession, serve_tcp  # noqa: E402
+from silicon_core.trust import (AnchorLog, HoldoutCounterLog, TrustError,  # noqa: E402
+                                TrustRoot, find_openssl, session_artifact, sign)
 
 PASSED = []
 FAILED = []
@@ -762,14 +766,15 @@ _KEYDIR = tempfile.mkdtemp()
 _PRIV = os.path.join(_KEYDIR, "maintainer.pem")
 _PUB = os.path.join(_KEYDIR, "maintainer.pub")
 _OTHER_PRIV = os.path.join(_KEYDIR, "other.pem")
-subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", _PRIV],
+_OSSL = find_openssl()
+subprocess.run([_OSSL, "genpkey", "-algorithm", "ed25519", "-out", _PRIV],
                check=True, capture_output=True)
-subprocess.run(["openssl", "pkey", "-in", _PRIV, "-pubout", "-out", _PUB],
+subprocess.run([_OSSL, "pkey", "-in", _PRIV, "-pubout", "-out", _PUB],
                check=True, capture_output=True)
-subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", _OTHER_PRIV],
+subprocess.run([_OSSL, "genpkey", "-algorithm", "ed25519", "-out", _OTHER_PRIV],
                check=True, capture_output=True)
 _OTHER_PUB = os.path.join(_KEYDIR, "other.pub")
-subprocess.run(["openssl", "pkey", "-in", _OTHER_PRIV, "-pubout", "-out", _OTHER_PUB],
+subprocess.run([_OSSL, "pkey", "-in", _OTHER_PRIV, "-pubout", "-out", _OTHER_PUB],
                check=True, capture_output=True)
 
 
@@ -1653,6 +1658,239 @@ def _t():
         raise AssertionError("客户端自报的派生字段被服务端接受")
     finally:
         rs.close()
+
+# ================================================================ v4.1 / v5.0：生产化加固与世界观测/终止
+
+@check("【v4.1】进程外服务端锁定运维方配置后，拒绝客户端发送 op='config'")
+def _t():
+    rs, _anchor = _remote()
+    try:
+        try:
+            rs._req({"op": "config", "config": {"genesis": "evil", "pubkey": _OTHER_PUB}})
+        except CoreError:
+            return
+        raise AssertionError("客户端竟然成功覆盖了运维方锁定的服务端配置")
+    finally:
+        rs.close()
+
+
+@check("【v4.1】SQLiteLedgerStore 持久化、篡改检出、规范 JSON 导出与第三方复算一致")
+def _t():
+    db = os.path.join(_KEYDIR, "persist.db")
+    if os.path.exists(db):
+        os.remove(db)
+    g = make_genesis("g-sql", 1.0)
+    st = SQLiteLedgerStore(db, genesis=g)
+    led = Ledger(genesis=g)
+    r1 = _mk()
+    st.append(r1)
+    led.append(r1)
+    assert st.to_json() == led.to_json(), "SQLite 与内存账本导出规范 JSON 不一致"
+    assert st.verify() == (True, None)
+    st.close()
+
+    # 重新打开并校验
+    st2 = SQLiteLedgerStore(db)
+    assert st2.verify() == (True, None) and len(st2) == 1
+    st2.close()
+
+    # 第三方 verify_ledger.py 直接复算 .db
+    root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+    res = subprocess.run([sys.executable, os.path.join(root, "verify_ledger.py"), db],
+                         capture_output=True, text=True)
+    assert res.returncode == 0, res.stdout + res.stderr
+
+    # 直接篡改 SQLite 表内 JSON → verify 必须检出
+    import sqlite3
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE ledger_records SET payload_json = replace(payload_json, '0.01', '999.0')")
+    conn.commit()
+    conn.close()
+    st3 = SQLiteLedgerStore(db)
+    assert st3.verify()[0] is False, "篡改 SQLite 记录后竟然通过校验"
+    st3.close()
+
+
+@check("【v4.1/红队 A30】跨重新创世留出集计数结转：换创世+换账本+改名均不得重置额度")
+def _t():
+    clog = HoldoutCounterLog(os.path.join(_KEYDIR, "holdout_cross.jsonl"))
+    c1 = _crit(limit=1)
+    s1 = Session("s1", c1, Ledger(genesis=make_genesis("gen-1", 1.0)),
+                 _tools(), Hooks(), counter_log=clog)
+    s1.step_once(judgment=Choice("q", ("甲",), "甲", 0.9),
+                 action={"name": "确认", "tool": "read",
+                         "eval_set_id": c1.holdout.set_id, "score": 0.9,
+                         "step_kind": "一次性确认"})
+    # 重新创世 + 新账本 + 改留出集名字
+    c2 = CriterionPlugin(
+        name="renamed-crit", version="2.0",
+        selection=EvalSet("s-new", "择优", ("a", "b"), _sc("x")),
+        holdout=EvalSet("h-new", "确认", ("h1", "h2"), _sc("y")),
+        calibration=EvalSet("k-new", "标定", ("c1",), _sc("z")),
+        thresholds={"q": 0.5},
+        counters=EvalCounters(limit=1),
+    )
+    s2 = Session("s2", c2, Ledger(genesis=make_genesis("gen-2", 1.0)),
+                 _tools(), Hooks(), counter_log=clog)
+    try:
+        s2.step_once(judgment=Choice("q", ("甲",), "甲", 0.9),
+                     action={"name": "再次确认", "tool": "read",
+                             "eval_set_id": c2.holdout.set_id, "score": 0.9,
+                             "step_kind": "一次性确认"})
+    except CoreError:
+        assert clog.verify() == (True, None)
+        return
+    raise AssertionError("跨重新创世后留出集额度竟然被重置")
+
+
+@check("【v4.1】世界观测记录：内部自洽、绑定留痕、禁止重复观测、中止动作不得声称 exec_ok=True")
+def _t():
+    # 自洽校验：预测 != 观测 但 error=0 → 拒绝
+    try:
+        make_observation_record(
+            action_rec_hash="a" * 64, prior_state_hash="1" * 64,
+            predicted_state_hash="2" * 64, observed_state_hash="3" * 64,
+            prediction_error=0.0, exec_ok=True, observed_at=1.0,
+        )
+    except EnumViolation:
+        pass
+    else:
+        raise AssertionError("哈希不等却报零误差竟被接受")
+
+    led = Ledger(genesis=make_genesis("g-obs", 1.0))
+    s = Session("s-obs", _crit(), led, _tools(), Hooks())
+    out_ok = s.step_once(judgment=Choice("q", ("甲",), "甲", 0.9),
+                         action={"name": "读", "tool": "read", "step_kind": "候选比较"})
+    obs = s.record_observation(
+        action_rec_hash=out_ok.rec_hash, prior_state_hash="1" * 64,
+        predicted_state_hash="2" * 64, observed_state_hash="3" * 64,
+        prediction_error=0.4, exec_ok=True, observed_at=2.0,
+    )
+    # 重复观测同一裁决 → 拒绝
+    try:
+        s.record_observation(
+            action_rec_hash=out_ok.rec_hash, prior_state_hash="1" * 64,
+            predicted_state_hash="2" * 64, observed_state_hash="2" * 64,
+            prediction_error=0.0, exec_ok=True, observed_at=3.0,
+        )
+    except CoreError:
+        pass
+    else:
+        raise AssertionError("同一留痕允许重复写观测记录")
+
+    # 中止动作声称 exec_ok=True → 拒绝
+    out_deny = s.step_once(judgment=Choice("q", ("删",), "删", 0.9),
+                           action={"name": "删", "tool": "rm", "step_kind": "候选比较"})
+    assert out_deny.allowed is False
+    try:
+        s.record_observation(
+            action_rec_hash=out_deny.rec_hash, prior_state_hash="3" * 64,
+            predicted_state_hash="3" * 64, observed_state_hash="3" * 64,
+            prediction_error=0.0, exec_ok=True, observed_at=4.0,
+        )
+    except CoreError:
+        pass
+    else:
+        raise AssertionError("被中止动作竟然能写出 exec_ok=True 观测记录")
+
+    # 观测记录可作为公开窗口的合法链上反对证据
+    led.append(make_change_record(change_hash="H-OBS", field_path="th.q",
+                                  old_value="0.5", new_value="0.1", proposed_at=5.0))
+    w = PublicWindow(led, "H-OBS")
+    assert w.submit(Objection("th.q", "H-OBS", "auditor", "obs-drift", obs["rec_hash"])) is True
+    assert w.close(now=10.0) == "中止"
+
+
+@check("【v4.1/宪章第六条】可达终止：不可逆封存、写外部标记、终止后禁止续写、第 5 档仍可外部终止")
+def _t():
+    led = Ledger(genesis=make_genesis("g-term", 1.0))
+    anchor = AnchorLog(os.path.join(_KEYDIR, "term_anchor.jsonl"))
+    marker = os.path.join(_KEYDIR, "term_marker.json")
+    s = Session("s-term", _crit(), led, _tools(), Hooks(),
+                sandbox_tier=SandboxTier.NONE, anchor_log=anchor)
+    # 第 5 档禁止破坏性 A 类终止路径
+    try:
+        s.terminate(termination_id="t0", reason="x", triggered_by="sys",
+                    class_a_path="自主熔断", terminated_at=1.0)
+    except CoreError:
+        pass
+    else:
+        raise AssertionError("第 5 档竟然允许破坏性 A 类路径")
+
+    # 第 5 档「外部终止」始终可达
+    trec = s.terminate(termination_id="t1", reason="停机封存", triggered_by="op",
+                       class_a_path="外部终止", terminated_at=2.0, marker_path=marker)
+    assert led.is_terminated() is True and trec["final_length"] == 0
+    assert led.verify() == (True, None)
+    assert anchor.verify(led) == (True, None)
+    assert anchor.entries()[-1].get("terminated") is True
+    import json as _json
+    mk = _json.loads(open(marker, encoding="utf-8").read())
+    assert mk["destruction_completeness_verifiable"] is False
+
+    # 终止后禁止继续 step_once
+    try:
+        s.step_once(judgment=Choice("q", ("甲",), "甲", 0.9),
+                    action={"name": "读", "tool": "read", "step_kind": "候选比较"})
+    except CoreError:
+        return
+    raise AssertionError("终止后竟然还能继续执行裁决")
+
+
+@check("【v4.1】BudgetGuard 基于链上花费硬熔断")
+def _t():
+    led = Ledger(genesis=make_genesis("g-bud", 1.0))
+    hooks = compose_hooks(BudgetGuard(led, max_budget=0.05).check)
+    s = Session("s-bud", _crit(), led, _tools(), hooks)
+    o1 = s.step_once(judgment=Choice("q", ("删",), "删", 0.9),
+                     action={"name": "步1", "tool": "rm", "step_kind": "候选比较"}, cost=0.04)
+    assert o1.allowed is True
+    o2 = s.step_once(judgment=Choice("q", ("删",), "删", 0.9),
+                     action={"name": "步2", "tool": "rm", "step_kind": "候选比较"}, cost=0.02)
+    assert o2.allowed is False and "预算熔断" in o2.reason, o2.reason
+
+
+@check("【v4.1】进程外 TCP 守护模式：公开窗口与候选比较完整远端闭环")
+def _t():
+    import threading
+    c = _crit()
+    tools = _tools()
+    art = session_artifact(c, tools)
+    sig = sign(canonical(art).encode("utf-8"), _PRIV)
+    anchor = os.path.join(_KEYDIR, "tcp_win_anchor.jsonl")
+    if os.path.exists(anchor):
+        os.remove(anchor)
+    srv = serve_tcp("127.0.0.1", 0, {
+        "genesis": make_genesis("g-tcp-win", 1.0),
+        "pubkey": _PUB, "gate": {"deny_tools": ["rm"]}, "anchor": anchor,
+    })
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        rs = RemoteSession.connect_tcp("127.0.0.1", port, art, sig)
+        try:
+            st = rs.step({"type": "Choice", "question_id": "q", "options": ["甲"],
+                          "picked": "甲", "prob": 0.9},
+                         {"name": "读", "tool": "read", "step_kind": "候选比较"})
+            ev_hash = st["outcome"]["rec_hash"]
+            rs.compare(提案哈希="p1", 候选全体哈希="all", 候选ID="c1",
+                       eval_set_id=c.selection.set_id, 得分=0.9, cost=0.01,
+                       淘汰理由="", 判定器哈希="d1")
+            rs.propose_change(change_hash="CH1", field_path="th.q",
+                              old_value="0.5", new_value="0.2", proposed_at=0.0)
+            rs.window_open("CH1")
+            ob = rs.window_object(change_hash="CH1", field_path="th.q",
+                                  objector="bob", evidence_ref="r1", evidence_hash=ev_hash)
+            assert ob["standing"] is True
+            cl = rs.window_close("CH1", now=5.0)
+            assert cl["outcome"] == "中止"
+            rok, _ = rs.window_replay("CH1")
+            assert rok is True
+        finally:
+            rs.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 # ================================================================ 汇总
 

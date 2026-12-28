@@ -20,11 +20,13 @@ __all__ = [
     "canonical", "digest", "CoreError", "FieldMissing", "FieldNotDerived",
     "EnumViolation", "PinViolation", "SetNotRegistered", "ToolNotDeclared",
     "STEP_KINDS", "QUESTION_TYPES", "EVAL_ROLES", "PLUGIN_KINDS", "TOOL_RISKS",
+    "CLASS_A_PATHS",
     "RECORD_FIELDS", "COMPARISON_FIELDS", "WINDOW_FIELDS", "OBJECTION_FIELDS",
-    "CHANGE_FIELDS", "GENESIS_FIELDS",
+    "CHANGE_FIELDS", "OBSERVATION_FIELDS", "TERMINATION_FIELDS", "GENESIS_FIELDS",
     "ToolDecl", "ToolRegistry",
     "make_record", "make_comparison_record", "make_window_record",
-    "make_objection_record", "make_change_record", "make_genesis", "parse_genesis",
+    "make_objection_record", "make_change_record", "make_observation_record",
+    "make_termination_record", "make_genesis", "parse_genesis",
     "Authority",
     "Ledger", "Plugin", "PluginRegistry", "Pin",
 ]
@@ -70,6 +72,12 @@ def digest(obj: Any) -> str:
     return hashlib.sha256(canonical(obj).encode("utf-8")).hexdigest()
 
 
+def _is_hex64(v: Any) -> bool:
+    """严格 64 位小写十六进制（拒绝 str 子类）。"""
+    return (type(v) is str and len(v) == 64
+            and all(c in "0123456789abcdef" for c in v))
+
+
 # ---------------------------------------------------------------- 封闭枚举
 
 #: 本步在流程中的种类。没有「其他」档——万能档会让集合身份检查失效。
@@ -86,6 +94,9 @@ PLUGIN_KINDS = frozenset({"判据", "工具", "钩子", "记忆"})
 
 #: 工具风险等级。**is_risky 由工具声明派生，不由调用方自报。**
 TOOL_RISKS = frozenset({"可逆", "高风险", "不可逆"})
+
+#: 宪章第六条（死亡必须可达）的 A 类终止路径封闭枚举。无万能档。
+CLASS_A_PATHS = frozenset({"自主熔断", "外部终止", "算力耗尽", "窗口回退终止"})
 
 
 # ---------------------------------------------------------------- 工具注册表
@@ -147,7 +158,7 @@ class ToolRegistry:
         return sorted(self._decls)
 
 
-# ---------------------------------------------------------------- 三类记录
+# ---------------------------------------------------------------- 记录字段集
 
 #: 裁决留痕必填字段。缺任一即无法构成合法记录。
 #: judgment_hash 是固化判断产物的哈希——裁决链只引用它，不读原始概率。
@@ -178,6 +189,19 @@ OBJECTION_FIELDS = (
 #: 变更记录必填字段（第三条 step 1：变更以字段路径＋新旧值结构化入链）。
 CHANGE_FIELDS = (
     "change_hash", "field_path", "old_value", "new_value", "proposed_at",
+)
+
+#: 世界观测记录必填字段（世界模型「预测 → 行动 → 观测误差」因果闭环）。
+#: 必须绑定一条已入链的裁决留痕（action_rec_hash），且误差与状态哈希内部自洽。
+OBSERVATION_FIELDS = (
+    "action_rec_hash", "prior_state_hash", "predicted_state_hash",
+    "observed_state_hash", "prediction_error", "exec_ok", "observed_at",
+)
+
+#: 终止记录必填字段（宪章第六条：死亡必须可达，链上不可逆封存 + 外部终止标记）。
+TERMINATION_FIELDS = (
+    "termination_id", "reason", "triggered_by",
+    "final_head", "final_length", "terminated_at", "class_a_path",
 )
 
 #: 创世记录字段：谱系指纹 ＋ 窗口期下界锚（秒）。缩短下界锚须重新创世。
@@ -214,6 +238,7 @@ class Authority:
     @classmethod
     def _mint(cls, criterion: Any, tools: Any) -> "Authority":
         return cls(criterion=criterion, tools=tools, _seal=_SEAL)
+
 
 #: status 的合法取值（由闸门结论派生，不由调用方自报）。
 STATUSES = frozenset({"完成", "失败", "中止", "交由人"})
@@ -264,20 +289,11 @@ def make_record(*, authority: "Authority",
     # judgment_hash 必须形如 64 位十六进制——红队证明空串、None、123、
     # 「not-a-hash」都被接受，而核心不保存固化产物供复核。
     jh = rec["judgment_hash"]
-    if not (type(jh) is str and len(jh) == 64
-            and all(c in "0123456789abcdef" for c in jh)):
+    if not _is_hex64(jh):
         raise EnumViolation("judgment_hash 必须是 64 位小写十六进制，实得 %r" % (jh,))
 
     # --- tool=None 只在「没有动作被执行」时允许 ---
-    # 红队证明：省略 tool 就跳过风险派生，任意危险动作都能记成无风险。
-    # 判据是**记录是否声称完成了动作**（gate_allowed）加上判断结论是否「不启动」，
-    # 不是 action 名字——红队证明把 action 名写成「不启动」即可跳过工具声明。
-    # 未通过/弃权的判断走 gate_allowed=False，没有动作被执行，因此不需要工具；
-    # v1.3 用 choice!="不启动" 一刀切，让 Noul/未达阈值路径直接崩溃且不写记录（C-2）。
     if rec["tool"] is None and gate_allowed:
-        # 「不启动」必须结论与动作名一致——否则任意动作名都能写出一条
-        # 免工具声明的「完成」记录（红队 B3 / B-6c）。
-        # 用 type(...) is str：str 子类可伪造 __eq__/__ne__（红队 A17）。
         if not (type(rec["choice"]) is str and rec["choice"] == "不启动"
                 and type(rec["action"]) is str and rec["action"] == "不启动"):
             raise ToolNotDeclared("声称完成的判断必须声明工具；"
@@ -317,18 +333,12 @@ def make_record(*, authority: "Authority",
         )
 
     # --- 留出集确认必须原子消耗计数器（放在所有校验之后，先算哈希再 bump）---
-    # 红队证明：confirm_once 从未被写入路径调用，limit 形同虚设。
     if rec["eval_set_role"] == "确认":
         counters = criterion.counters
-        # 键必须是**内容哈希**，与 confirm_once 同一套。
-        # 红队证明：用 set_id（含名称与角色）会导致两套计数互不消耗，
-        # 改名后额度回到 0——上限形同虚设。
         key = criterion.holdout.content_key
         if counters.exhausted(key):
             raise CoreError("留出集确认次数超限（%d），判定已污染，不得再写确认记录"
                             % counters.limit)
-    # 先完成全部校验与内容哈希，再消耗配额——否则不可序列化的输入
-    # 会在 bump 之后抛错，配额白烧且无记录。
     rec["rec_hash"] = digest({k: v for k, v in rec.items() if k != "rec_hash"})
 
     if rec["eval_set_role"] == "确认":
@@ -458,7 +468,68 @@ def make_objection_record(**kw: Any) -> Dict[str, Any]:
     return rec
 
 
+def make_observation_record(**kw: Any) -> Dict[str, Any]:
+    """构造一条世界观测记录（世界模型「预测 → 行动 → 观测误差」闭环）。
+
+    内部自洽强制：
+    - action_rec_hash 与三个状态哈希都必须是 64 位小写十六进制；
+    - prediction_error 必须落在 [0.0, 1.0] 有限区间；
+    - predicted_state_hash == observed_state_hash 时 prediction_error 必须为 0.0；
+      不相等时 prediction_error 必须 > 0.0（防止伪造零误差自欺）；
+    - exec_ok 必须是真 bool；observed_at 必须是非负有限数。
+    """
+    _check_supplied(kw, OBSERVATION_FIELDS)
+    rec = dict(kw)
+    for k in ("action_rec_hash", "prior_state_hash",
+              "predicted_state_hash", "observed_state_hash"):
+        if not _is_hex64(rec[k]):
+            raise EnumViolation("%s 必须是 64 位小写十六进制，实得 %r" % (k, rec[k]))
+    err = rec["prediction_error"]
+    if not _finite_nonneg(err) or float(err) > 1.0:
+        raise EnumViolation("prediction_error 必须在 [0.0, 1.0] 区间内，实得 %r" % (err,))
+    err_f = float(err)
+    same_state = rec["predicted_state_hash"] == rec["observed_state_hash"]
+    if same_state and err_f != 0.0:
+        raise EnumViolation("预测状态与观测状态哈希一致，prediction_error 必须为 0.0")
+    if (not same_state) and err_f == 0.0:
+        raise EnumViolation("预测状态与观测状态哈希不一致，prediction_error 不得为 0.0")
+    if not isinstance(rec["exec_ok"], bool):
+        raise EnumViolation("exec_ok 必须是 bool，实得 %r" % type(rec["exec_ok"]).__name__)
+    if not _finite_nonneg(rec["observed_at"]):
+        raise EnumViolation("observed_at 必须是非负有限数")
+    rec["prediction_error"] = err_f
+    rec["observed_at"] = float(rec["observed_at"])
+    rec["rec_hash"] = digest({k: v for k, v in rec.items() if k != "rec_hash"})
+    return rec
+
+
+def make_termination_record(**kw: Any) -> Dict[str, Any]:
+    """构造一条终止记录（宪章第六条：死亡必须可达）。
+
+    诚实边界：本记录与外部终止标记只证明谱系已不可逆封存，不声称数据已被物理销毁。
+    """
+    _check_supplied(kw, TERMINATION_FIELDS)
+    rec = dict(kw)
+    for k in ("termination_id", "reason", "triggered_by", "final_head"):
+        if type(rec[k]) is not str or not rec[k]:
+            raise EnumViolation("%s 必须是非空字符串" % k)
+    fl = rec["final_length"]
+    if not isinstance(fl, int) or isinstance(fl, bool) or fl < 0:
+        raise EnumViolation("final_length 必须是非负整数，实得 %r" % (fl,))
+    if not _finite_nonneg(rec["terminated_at"]):
+        raise EnumViolation("terminated_at 必须是非负有限数")
+    if rec["class_a_path"] not in CLASS_A_PATHS:
+        raise EnumViolation("class_a_path 非法（不在 CLASS_A_PATHS 内）: %r" % (rec["class_a_path"],))
+    rec["terminated_at"] = float(rec["terminated_at"])
+    rec["rec_hash"] = digest({k: v for k, v in rec.items() if k != "rec_hash"})
+    return rec
+
+
 # ---------------------------------------------------------------- 哈希链
+
+#: 终止后禁止继续写入的活跃动作记录类别
+_POST_TERM_FORBIDDEN = frozenset({"留痕", "候选比较", "观测", "变更", "终止"})
+
 
 @dataclass
 class Ledger:
@@ -474,23 +545,48 @@ class Ledger:
     #: 链自身添加的键，计算内容哈希时必须排除
     _CHAIN_KEYS = ("prev_hash", "chain_hash", "rec_hash")
 
-    #: 三类记录的封闭字段集。append 入口必须精确匹配其一。
+    #: 七类记录的封闭字段集。append 入口必须精确匹配其一。
     _KINDS = (("留痕", RECORD_FIELDS), ("候选比较", COMPARISON_FIELDS),
               ("窗口", WINDOW_FIELDS), ("反对", OBJECTION_FIELDS),
-              ("变更", CHANGE_FIELDS))
+              ("变更", CHANGE_FIELDS), ("观测", OBSERVATION_FIELDS),
+              ("终止", TERMINATION_FIELDS))
+
+    _KIND_MAP = {
+        "留痕": RECORD_FIELDS, "候选比较": COMPARISON_FIELDS,
+        "窗口": WINDOW_FIELDS, "反对": OBJECTION_FIELDS,
+        "变更": CHANGE_FIELDS, "观测": OBSERVATION_FIELDS,
+        "终止": TERMINATION_FIELDS,
+    }
+
+    def is_terminated(self) -> bool:
+        """谱系是否已有终止记录。"""
+        return bool(self.of_kind("终止"))
+
+    def find_rec_hash(self, rec_hash: str) -> Optional[Dict[str, Any]]:
+        """按 rec_hash 查找链上记录。"""
+        if type(rec_hash) is not str:
+            return None
+        for r in self.records:
+            if r.get("rec_hash") == rec_hash:
+                return r
+        return None
 
     def append(self, record: Dict[str, Any]) -> str:
         if "rec_hash" not in record:
             raise CoreError("记录缺 rec_hash，不得入链")
-        # 精确字段集匹配（排除链键）——红队证明裸字典可入链，
-        # 且「留痕∪窗口」混合记录会同时命中两类 of_kind。
         body_keys = {k for k in record if k not in self._CHAIN_KEYS}
         matched = [name for name, fields in self._KINDS
                    if body_keys == set(fields)]
         if not matched:
             raise CoreError("记录字段集不匹配任何一类封闭记录，拒绝入链: %s"
                             % sorted(body_keys))
+        kind = matched[0]
+        if self.is_terminated() and kind in _POST_TERM_FORBIDDEN:
+            raise CoreError("谱系已终止，不得继续写入 %s 记录" % kind)
         prev = self.records[-1]["chain_hash"] if self.records else self.genesis
+        if kind == "终止":
+            if record.get("final_length") != len(self.records) or record.get("final_head") != prev:
+                raise CoreError("终止记录的 final_head / final_length 与当前链状态不符")
         entry = dict(record)
         entry["prev_hash"] = prev
         entry["chain_hash"] = digest({"prev": prev, "rec": entry["rec_hash"]})
@@ -500,30 +596,44 @@ class Ledger:
     def verify(self) -> Tuple[bool, Optional[int]]:
         """重放校验。返回 (是否完好, 第一个断裂位置)。
 
-        必须重算每条记录的 rec_hash 并与内容比对——
-        红队证明：只校验 chain_hash 不够，因为 chain_hash 只承诺
-        rec_hash 这个字符串、不承诺内容；改掉 status/is_risky/cost 后
-        链校验仍会通过，连重算全链都不需要。
+        必须重算每条记录的 rec_hash 并与内容比对，同时校验封闭字段集、
+        记录内部自洽（窗口/变更/观测/终止）及终止后无非法续写。
         """
         prev = self.genesis
+        terminated = False
         for i, e in enumerate(self.records):
             if e.get("prev_hash") != prev:
                 return False, i
             body = {k: v for k, v in e.items() if k not in self._CHAIN_KEYS}
-            # 字段集必须精确匹配某一类记录，窗口记录必须自洽——
-            # 否则导入的畸形账本能通过链校验（红队 A15）。
-            if not any(set(body) == set(f) for _n, f in self._KINDS):
+            matched = [n for n, f in self._KINDS if set(body) == set(f)]
+            if not matched:
                 return False, i
-            if set(body) == set(WINDOW_FIELDS):
+            kind = matched[0]
+            if terminated and kind in _POST_TERM_FORBIDDEN:
+                return False, i
+            if kind == "窗口":
                 try:
                     make_window_record(**body)
                 except CoreError:
                     return False, i
-            if set(body) == set(CHANGE_FIELDS):
+            elif kind == "变更":
                 try:
                     make_change_record(**body)
                 except CoreError:
                     return False, i
+            elif kind == "观测":
+                try:
+                    make_observation_record(**body)
+                except CoreError:
+                    return False, i
+            elif kind == "终止":
+                try:
+                    make_termination_record(**body)
+                except CoreError:
+                    return False, i
+                if body.get("final_length") != i or body.get("final_head") != prev:
+                    return False, i
+                terminated = True
             if digest(body) != e.get("rec_hash"):
                 return False, i
             expect = digest({"prev": prev, "rec": e["rec_hash"]})
@@ -537,9 +647,7 @@ class Ledger:
 
     def of_kind(self, kind: str) -> List[Dict[str, Any]]:
         """按记录种类筛选。种类由字段集区分，不靠额外标记字段。"""
-        fields = {"留痕": RECORD_FIELDS, "候选比较": COMPARISON_FIELDS,
-                  "窗口": WINDOW_FIELDS, "反对": OBJECTION_FIELDS,
-                  "变更": CHANGE_FIELDS}[kind]
+        fields = self._KIND_MAP[kind]
         return [r for r in self.records
                 if {k for k in r if k not in self._CHAIN_KEYS} == set(fields)]
 
@@ -651,14 +759,11 @@ class Pin:
         pid = self.pins.get(name)
         if pid is None:
             raise PinViolation("会话 %s 未钉住插件 %s" % (self.session_id, name))
-        # 钉住了但注册表里没有：这是钉住与实际加载不一致，不是「未注册」，
-        # 报错类型必须能区分——否则调用方会把它误当成注册表问题去修。
         if pid not in registry.all_pids():
             raise PinViolation("会话 %s 钉住的插件未加载: %s" % (self.session_id, pid))
         plugin = registry.get(pid)
         if plugin.name != name:
             raise PinViolation("钉住的插件名不符: %s != %s" % (plugin.name, name))
-        # 红队证明：只比 name 不够——payload 可变，resolve 会返回内容已变的插件
         if plugin.pid != pid:
             raise PinViolation("插件内容已变（钉住 %s，实际 %s），钉住失效"
                                % (pid, plugin.pid))

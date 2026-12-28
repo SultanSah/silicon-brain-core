@@ -8,8 +8,8 @@
 ![license](https://img.shields.io/badge/license-MIT-8b5cf6?style=flat-square)
 ![python](https://img.shields.io/badge/python-3.11%2B-38bdf8?style=flat-square)
 ![deps](https://img.shields.io/badge/%E4%BE%9D%E8%B5%96-%E4%BB%85%E6%A0%87%E5%87%86%E5%BA%93-34d399?style=flat-square)
-![tests](https://img.shields.io/badge/%E8%87%AA%E6%A3%80-131%20%E9%A1%B9%E9%80%9A%E8%BF%87-34d399?style=flat-square)
-![probes](https://img.shields.io/badge/%E5%AF%B9%E6%8A%97%E6%8E%A2%E9%92%88-13/13%20%E6%8B%A6%E4%BD%8F-34d399?style=flat-square)
+![tests](https://img.shields.io/badge/%E8%87%AA%E6%A3%80-153%20%E9%A1%B9%E9%80%9A%E8%BF%87-34d399?style=flat-square)
+![probes](https://img.shields.io/badge/%E5%AF%B9%E6%8A%97%E6%8E%A2%E9%92%88-18/18%20%E6%8B%A6%E4%BD%8F-34d399?style=flat-square)
 ![redteam](https://img.shields.io/badge/%E7%BA%A2%E9%98%9F-8%20%E8%BD%AE%E5%85%A8%20FAIL-f59e0b?style=flat-square)
 
 </div>
@@ -78,12 +78,14 @@
 ## 五分钟上手
 
 ```bash
-python3 tests/test_core.py          # 131 项自检
-python3 probe.py                    # 13 条对抗性探针（应全部拦住）
+python3 tests/test_core.py          # L0 核心 138 项自检
+python3 tests/test_world.py         # L1/L2 世界模型 15 项自检
+python3 probe.py                    # 18 条对抗性探针（应全部拦住）
 python3 checks/code_checks.py       # 5 项代码层构建期检查
-python3 checks/field_audit.py       # 字段来源盘点
+python3 checks/field_audit.py       # 字段来源盘点（7 类记录）
 python3 checks/spec_checks.py CHARTER.md   # 文档层检查
-python3 demo.py                     # 最小可运行演示
+python3 demo.py                     # L0 最小可运行演示
+python3 world_demo.py               # 神经-符号世界模型端到端演示（TCP 守护 + SQLite WAL + 校准 + 沙箱）
 ```
 
 **演示会看到**：判据插件装载且三个集合两两不相交 · 会话钉住判据版本 · 钩子拦下高风险动作（fail-closed）· 因果簿每条记录字段齐备且链校验完好 · 留出集确认第 4 次被拒（超限判污染）· **尝试把留出集得分用于候选比较 → 写入层直接拒绝**。
@@ -196,19 +198,30 @@ v1.5 修掉的三条：C-2（弃权路径崩溃且不留痕）、C-14（替换�
 ## 目录结构
 
 ```
-silicon_core/
-  __init__.py    记录字段化、哈希链、插件、版本钉住
+silicon_core/              L0 治理与可验证执行微内核（零第三方依赖）
+  __init__.py    7 类封闭记录、哈希链、插件、版本钉住
   judgment.py    类型化判断（Choice / Score / Noul）与固化
-  criterion.py   判据插件：三集合、确认计数、分辨率表
-  governance.py  机械钩子、沙箱谱系、公开窗口
-  session.py     会话与最小循环
-  trust.py       进程外信任：产物签名、链头与长度锚定
-tests/test_core.py       131 项自检
-probe.py                 13 条对抗性探针
+  criterion.py   判据插件：三集合、确认计数、分辨率表、DataCriterion
+  governance.py  机械钩子、链上预算熔断、沙箱谱系、公开窗口
+  session.py     会话循环、世界观测闭环、宪章第六条可达终止
+  storage.py     纯标准库 SQLite WAL 持久化账本（与 JSON 规范导出等价）
+  trust.py       进程外信任：ed25519 产物签名、锚链、跨创世留出集计数日志、终止标记
+  remote.py      运维方锁定配置的进程外账本与闸门守护（stdio / TCP）
+silicon_world/             L1/L2 神经-符号世界模型运行时（零第三方依赖，单向依赖 L0）
+  state.py       不可变显式世界状态图谱、StatePatch 与确定性预测误差度量
+  calibration.py Platt Scaling 概率校准器（ECE / Brier / 多样本一致性频率）
+  llm.py         OpenAI 兼容协议适配器（DeepSeek/OpenAI/Ollama）+ 确定性离线仿真后端
+  sandbox.py     可插拔隔离沙箱（SubprocessSandbox / DockerSandbox）+ 超时 fail-closed HITL
+  memory.py      三库分离因果记忆（证据句柄核验 + 免疫印记防污染留出集 + 带句柄洗髓）
+  engine.py      完整 Predict → Compare → Calibrate → Gate → Execute → Observe 主循环
+tests/test_core.py       L0 核心自检（138 项）
+tests/test_world.py      L1/L2 世界模型自检（15 项）
+probe.py                 18 条对抗性探针
 checks/                  代码层、文档层、字段来源盘点
-demo.py                  最小可运行演示
-verify_ledger.py         第三方复算工具（账本 JSON + 锚文件）
-remote_server.py          进程外账本与闸门服务（由运维方启动）
+demo.py                  L0 最小可运行演示
+world_demo.py            神经-符号世界模型端到端演示
+verify_ledger.py         第三方复算工具（支持 JSON / SQLite .db + 锚文件 + 跨创世计数日志）
+remote_server.py         进程外账本与闸门守护服务（--config / --tcp）
 CHARTER.md               开源共创宪章（6 条）
 THREAT_MODEL.md          威胁模型：防得住什么、防不住什么
 CONTRIBUTING.md          贡献指南

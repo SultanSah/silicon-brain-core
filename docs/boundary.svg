@@ -15,7 +15,7 @@
     <text x="664" y="84" font-size="22" font-weight="700" fill="#EDE9FE">进程外 · 防进程内的对手</text>
     <text x="664" y="112" font-size="14" fill="#A5B4FC">密钥与锚文件都不在进程里</text>
     <g font-size="15" fill="#DDD6FE">
-      <text x="664" y="150">· 判据与工具表产物签名，覆盖评分代码</text>
+      <text x="664" y="150">· 判据载荷与工具表产物签名（不含评分代码）</text>
       <text x="664" y="178">· 链头与长度锚定到只追加文件</text>
       <text x="664" y="206">· 私钥由维护者持有，第三方可验签</text>
       <text x="664" y="234">· 未验签的会话在锚记录里写明 signed=false</text>

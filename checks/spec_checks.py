@@ -91,7 +91,7 @@ def c_mechanical_must_name_carrier(text: str) -> None:
     lines = _lines(text)
     in_block = False
     for i, ln in enumerate(lines, 1):
-        if ln.strip().startswith("\`\`\`"):
+        if ln.strip().startswith("```"):
             in_block = not in_block
             continue
         if in_block:

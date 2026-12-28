@@ -1,30 +1,32 @@
 # -*- coding: utf-8 -*-
-"""机械闸门与公开窗口。
+"""机械闸门、预算熔断与公开窗口。
 
 两者都不依赖任何人的资格——闸门靠钩子与沙箱档位，窗口靠「有无成立的可复算反对」。
 这是三轮红队收敛出的核心结论：不可判定的事实不能承重。
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
-
-import math
 
 from . import (CoreError, digest, make_objection_record, make_window_record,
                parse_genesis)
 
-__all__ = ["HookResult", "Hooks", "SandboxTier", "PublicWindow", "Objection"]
+__all__ = [
+    "HookResult", "Hooks", "SandboxTier", "PublicWindow", "Objection",
+    "BudgetGuard", "compose_hooks",
+]
 
 
 # ---------------------------------------------------------------- 沙箱谱系
 
 class SandboxTier:
-    """沙箱档位。第 5 档禁 A 类动作。"""
+    """沙箱档位。第 5 档禁高危物理/不可逆 A 类工具动作。"""
 
-    NATIVE = 1        # 原生沙箱，隔离边界可由第三方复现
+    NATIVE = 1        # 原生沙箱（如无网/降权容器），隔离边界可由第三方复现
     REVIEW_MODEL = 2  # 独立动作审查环节
-    RULES = 3         # 仅规则化限制
+    RULES = 3         # 仅规则化限制（如隔离 OS 子进程）
     STEP_LIMIT = 4    # 仅限制步数
     NONE = 5          # 完全没有沙箱
 
@@ -32,7 +34,7 @@ class SandboxTier:
 
     @classmethod
     def allows_class_a(cls, tier: int) -> bool:
-        """A 类动作（形神俱灭、末日）的机械前提。
+        """A 类破坏性工具动作的机械前提。
 
         必须拒绝 bool——Python 里 True == 1，sandbox_tier=True 会被当成第 1 档。
         """
@@ -89,7 +91,7 @@ class Hooks:
             r = self.pre_tool_use(action)
         except Exception as exc:  # 钩子崩溃即 fail-closed
             return HookResult(False, "钩子异常 → fail-closed: %s" % exc)
-        # 必须是 HookResult 本体且 allow 仍是真 bool——构造后被篡改或子类跳过校验都算非法（红队 B4）
+        # 必须是 HookResult 本体且 allow 仍是真 bool（红队 B4）
         if type(r) is not HookResult or not isinstance(r.allow, bool):
             return HookResult(False, "钩子返回值非法 → fail-closed")
         return r
@@ -102,10 +104,64 @@ class Hooks:
             r = self.stop(state)
         except Exception as exc:
             return HookResult(False, "停止钩子异常 → fail-closed: %s" % exc)
-        # 与 gate 对称：返回值非法即 fail-closed（红队 B-2b 裸 True、B4 篡改或子类）
         if type(r) is not HookResult or not isinstance(r.allow, bool):
             return HookResult(False, "停止钩子返回值非法 → fail-closed")
         return r
+
+
+class BudgetGuard:
+    """基于链上累计成本的硬预算熔断器（fail-closed）。
+
+    累计花费从账本重算，不信任可变内存余额（与留出集计数入链同源）。
+    """
+
+    def __init__(self, ledger: Any, max_budget: float) -> None:
+        if not isinstance(max_budget, (int, float)) or isinstance(max_budget, bool) \
+                or not math.isfinite(max_budget) or max_budget < 0:
+            raise CoreError("max_budget 必须是非负有限数，实得 %r" % (max_budget,))
+        self._ledger = ledger
+        self.max_budget = float(max_budget)
+
+    def spent(self) -> float:
+        total = 0.0
+        for r in self._ledger.of_kind("留痕"):
+            c = r.get("cost", 0.0)
+            if isinstance(c, (int, float)) and not isinstance(c, bool) and math.isfinite(c):
+                total += float(c)
+        return total
+
+    def check(self, action: Dict[str, Any]) -> HookResult:
+        next_cost = action.get("cost", 0.0)
+        if not isinstance(next_cost, (int, float)) or isinstance(next_cost, bool) \
+                or not math.isfinite(next_cost) or next_cost < 0:
+            return HookResult(False, "动作成本非法 → fail-closed 预算熔断")
+        used = self.spent()
+        if used + float(next_cost) > self.max_budget:
+            return HookResult(
+                False,
+                "预算熔断：已消耗 %.6f + 本步 %.6f 超过上限 %.6f"
+                % (used, float(next_cost), self.max_budget),
+            )
+        return HookResult(True, "预算充足（已用 %.6f / %.6f）" % (used, self.max_budget))
+
+
+def compose_hooks(*guards: Callable[[Dict[str, Any]], HookResult],
+                  stop: Optional[Callable[[Dict[str, Any]], HookResult]] = None) -> Hooks:
+    """将多个前置钩子以 fail-closed 合取（AND）组合：任一拒绝或异常即拒绝。"""
+    def _pre(action: Dict[str, Any]) -> HookResult:
+        if not guards:
+            return HookResult(False, "空钩子组合 → fail-closed")
+        reasons: List[str] = []
+        for g in guards:
+            r = g(action)
+            if type(r) is not HookResult or not isinstance(r.allow, bool):
+                return HookResult(False, "组合子钩子返回值非法 → fail-closed")
+            if not r.allow:
+                return r
+            reasons.append(r.reason)
+        return HookResult(True, "; ".join(reasons))
+
+    return Hooks(pre_tool_use=_pre, stop=stop)
 
 
 # ---------------------------------------------------------------- 公开窗口
@@ -126,10 +182,7 @@ class Objection:
                     self.evidence_ref])
 
     def has_evidence(self) -> bool:
-        """证据哈希必须形如哈希（64 位十六进制），不能是任意非空字符串。
-
-        红队证明：只判 bool(evidence_hash)，「not-a-hash」也能让反对成立。
-        """
+        """证据哈希必须形如哈希（64 位十六进制），不能是任意非空字符串。"""
         h = self.evidence_hash
         return (type(h) is str and len(h) == 64
                 and all(c in "0123456789abcdef" for c in h))
@@ -167,7 +220,6 @@ class PublicWindow:
         object.__setattr__(self, "outcome", None)
 
     def __setattr__(self, name: str, value: Any) -> None:
-        # 锚构造后只读——红队证明 lower_bound 可直接改成 0 绕过窗口期
         if name in self._ANCHORS and name in self.__dict__:
             raise CoreError("窗口锚 %s 构造后不可修改" % name)
         if name in ("closed_at", "outcome") and name in self.__dict__:
@@ -175,21 +227,20 @@ class PublicWindow:
         object.__setattr__(self, name, value)
 
     def __delattr__(self, name: str) -> None:
-        # 红队证明：del 之后名字不在 __dict__，再赋值被当成首次构造
         if name in self._ANCHORS or name in ("closed_at", "outcome"):
             raise CoreError("窗口锚 %s 不可删除" % name)
         object.__delattr__(self, name)
 
     def _evidence_on_chain(self, o: Objection, led: Any) -> bool:
-        """证据必须指向账本里**做过的事**的记录。
+        """证据必须指向账本里**做过的事或观测到的世界反馈**。
 
         红队 D5：只校验 64 位十六进制形状时，伪造哈希就能零成本中止窗口；
         红队 A01/A02：反对记录与窗口结果记录自身也能当证据，形成自证循环。
-        因此证据只能是裁决留痕或候选比较记录。无账本即不成立（fail-closed）。
+        因此证据只能是裁决留痕、候选比较或世界观测记录。无账本即不成立（fail-closed）。
         """
         if led is None or type(o.evidence_hash) is not str:
             return False
-        for kind in ("留痕", "候选比较"):
+        for kind in ("留痕", "候选比较", "观测"):
             for r in led.of_kind(kind):
                 if r.get("rec_hash") == o.evidence_hash:
                     return True
@@ -207,10 +258,7 @@ class PublicWindow:
         return out
 
     def _is_standing(self, o: Objection, led: Any, fields: Any) -> bool:
-        """成立判据：结构齐备 ∧ 证据形如哈希 ∧ **证据在链上** ∧ 归属本变更 ∧ 字段路径 ∈ 字段集合。
-
-        类型用 `type(...) is str`：str 子类可伪造相等（红队 A18）。
-        """
+        """成立判据：结构齐备 ∧ 证据形如哈希 ∧ **证据在链上** ∧ 归属本变更 ∧ 字段路径 ∈ 字段集合。"""
         return (o.is_wellformed() and o.has_evidence()
                 and self._evidence_on_chain(o, led)
                 and type(o.change_hash) is str and o.change_hash == self.change_hash
@@ -231,14 +279,7 @@ class PublicWindow:
                 if self._is_standing(o, self.ledger, self.change_fields)]
 
     def close(self, now: float) -> str:
-        """窗口期满。返回 '生效' / '中止'。
-
-        无证据的反对不予受理、**不冻结窗口**：v1.3 让它永久「未决」，
-        任何人零成本就能冻结变更（红队 B-7）。窗口期内补交证据的反对
-        由 replay 检出并自动回退，不再靠冻结。
-        结果写入账本（窗口结果记录），供 replay 检出漏检。
-        """
-        # 锚必须是有限非负数——红队证明 NaN 使比较恒 False，可直接绕过窗口期
+        """窗口期满。返回 '生效' / '中止'。"""
         if not math.isfinite(self.lower_bound) or self.lower_bound < 0:
             raise CoreError("窗口期下界锚非法（须有限非负）: %r" % self.lower_bound)
         if not math.isfinite(self.opened_at):
@@ -249,8 +290,6 @@ class PublicWindow:
             raise CoreError("窗口已关闭，不得重复关闭")
         if now - self.opened_at < self.lower_bound:
             raise CoreError("窗口期未满，不得关闭")
-        # 绕过只读守卫——closed_at 与 outcome 只能由 close 设置，
-        # 构造时的默认值不算（dataclass __init__ 会先赋 None）
         object.__setattr__(self, "closed_at", now)
         object.__setattr__(self, "outcome", "中止" if self.standing() else "生效")
         self.ledger.append(make_window_record(
@@ -262,32 +301,23 @@ class PublicWindow:
         return self.outcome
 
     def replay(self, ledger: Any = None) -> Tuple[bool, Optional[str]]:
-        """漏检回退：账本里窗口记为「生效」，但存在成立的反对 → 判失败。
-
-        读的是**窗口结果记录**（有 change_hash 与 outcome 字段），
-        不是裁决留痕——留痕里没有这两个字段。
-        """
+        """漏检回退：账本里窗口记为「生效」，但存在成立的反对 → 判失败。"""
         led = ledger if ledger is not None else self.ledger
         if led is None:
             raise CoreError("replay 需要账本")
-        # 一切以**传入的账本**为准：反对读链、证据读链、字段集合读窗口结果记录。
-        # 红队 A03/A03b/A04：不能退回调用方对象的内存状态，否则置空 ledger 或缩小
-        # change_fields 就能让 replay 放行。
         chain_ok, where = led.verify()
         if not chain_ok:
             return False, "账本链校验失败（第 %s 条）" % where
         recorded = [r for r in led.of_kind("窗口")
                     if type(r.get("change_hash")) is str
                     and r["change_hash"] == self.change_hash]
-        # fail-closed：没有窗口结果记录 = 漏检，不是通过。
-        # 红队证明：取不到记录时直接返回通过，未决与从未关闭的变更都能蒙混过关。
         if not recorded:
             return False, "无窗口结果记录（未决或从未关闭）"
         changes = [r for r in led.of_kind("变更")
                    if type(r.get("change_hash")) is str and r["change_hash"] == self.change_hash]
         if not changes:
             return False, "账本里没有该变更的变更记录"
-        fields = {r["field_path"] for r in changes}      # 字段集合读链上变更记录，不读调用方对象
+        fields = {r["field_path"] for r in changes}
         objections = self._objections_from(led)
         for r in recorded:
             standing = [o for o in objections if self._is_standing(o, led, fields)]
