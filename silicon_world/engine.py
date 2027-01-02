@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -97,6 +98,10 @@ class CycleOutcome:
     prediction_error: float
     exec_result: ExecutionResult
     imprint: Optional[ImmuneImprint] = None
+    outcome_kind: str = ""
+    calibrator_hash: str = ""
+    scorer_hash: str = ""
+    winner_score: float = 0.0
 
 
 def _judgment_to_wire(j: Any) -> Dict[str, Any]:
@@ -129,6 +134,7 @@ class WorldModelEngine:
         memory: Optional[CausalMemory] = None,
         selection_eval_set_id: Optional[str] = None,
         judge_hash: Optional[str] = None,
+        allow_uncalibrated: bool = False,
     ) -> None:
         if not isinstance(session, (Session, RemoteSession)):
             raise CoreError("session 必须是 Session 或 RemoteSession")
@@ -136,18 +142,55 @@ class WorldModelEngine:
         self.backend = backend
         self.executor = executor
         self.env = env
-        self.calibrator = calibrator or ProbabilityCalibrator()
+        if calibrator is not None and not isinstance(calibrator, ProbabilityCalibrator):
+            raise CoreError("calibrator 必须是 ProbabilityCalibrator 实例")
+        if type(allow_uncalibrated) is not bool:
+            raise CoreError("allow_uncalibrated 必须是 bool，实得 %r"
+                            % type(allow_uncalibrated).__name__)
+        self.allow_uncalibrated = allow_uncalibrated
+        self.calibrator = calibrator if calibrator is not None else ProbabilityCalibrator()
+        # 必须有「已拟合 + 至少 2 条校准样本」的证据；仅 fitted=True 的恒等器过不了门。
+        if not (self.calibrator.fitted and self.calibrator.n_samples >= 2) \
+                and not self.allow_uncalibrated:
+            raise CoreError(
+                "WorldModelEngine 需要已拟合且至少 2 条样本的概率校准器："
+                "请先 calibration.fit(...)；未校准路径必须显式 allow_uncalibrated=True"
+            )
+        self.calibrator_hash = digest(self.calibrator.to_dict())
         self.memory = memory or CausalMemory()
         self.selection_eval_set_id = selection_eval_set_id
-        self.judge_hash = judge_hash or digest({"calibrator": self.calibrator.to_dict()})
+        self.scorer_version = "calibrated_prob_minus_cost_v1"
+        # 判定器哈希绑定真正的评分器版本、校准器状态与选择集，而不是模型自报分数。
+        computed_judge = digest({
+            "scorer": self.scorer_version,
+            "calibrator": self.calibrator.to_dict(),
+            "selection_set": selection_eval_set_id,
+        })
+        if judge_hash is not None and judge_hash != computed_judge:
+            raise CoreError("judge_hash 由评分器版本/校准器/选择集派生，不接受调用方覆盖")
+        self.judge_hash = computed_judge
+
+    def _candidate_score(self, cal_judgment: Any, proposal: CandidateProposal) -> float:
+        """确定性选择集评分：校准概率为主项，模型自报成本只作 ≤0.25 的次级惩罚。
+
+        模型自报的 `selection_score` 不再参与排序（防自我抬分/提示注入）。
+        """
+        p = float(getattr(cal_judgment, "prob", 0.0))
+        if not (0.0 <= p <= 1.0):
+            raise CoreError("校准后的概率越界: %r" % (p,))
+        cost = float(proposal.estimated_cost)
+        if not math.isfinite(cost) or cost < 0:
+            raise CoreError("候选 estimated_cost 必须是非负有限数: %r" % (proposal.estimated_cost,))
+        return round(p - 0.25 * min(cost, 1.0), 6)
 
     def _record_comparisons(
         self, proposals: List[CandidateProposal], winner: CandidateProposal,
+        scores: Dict[str, float],
     ) -> int:
         if len(proposals) < 2 or self.selection_eval_set_id is None:
             return 0
         all_hash = digest([
-            {"id": p.candidate_id, "score": p.selection_score, "cost": p.estimated_cost}
+            {"id": p.candidate_id, "score": scores[p.candidate_id], "cost": p.estimated_cost}
             for p in proposals
         ])
         count = 0
@@ -156,13 +199,16 @@ class WorldModelEngine:
                 "id": p.candidate_id, "action": p.action,
                 "patch": p.expected_patch.to_dict(),
             })
-            elim = "" if p.candidate_id == winner.candidate_id else "选择集得分低于胜出候选 %s" % winner.candidate_id
+            score = scores[p.candidate_id]
+            elim = ("" if p.candidate_id == winner.candidate_id else
+                    "选择集得分 %.6f 低于胜出候选 %s (%.6f)"
+                    % (score, winner.candidate_id, scores[winner.candidate_id]))
             fields = {
                 "提案哈希": prop_hash,
                 "候选全体哈希": all_hash,
                 "候选ID": p.candidate_id,
                 "eval_set_id": self.selection_eval_set_id,
-                "得分": float(p.selection_score),
+                "得分": float(score),
                 "cost": float(p.estimated_cost),
                 "淘汰理由": elim,
                 "判定器哈希": self.judge_hash,
@@ -199,16 +245,25 @@ class WorldModelEngine:
         if not proposals:
             raise CoreError("模型后端未返回任何候选提案")
 
-        # 2. 选择集择优（多候选时按选择集得分确定性排序并写入候选比较记录）
+        # 2. 先校准、再按确定性选择集评分器排序；模型自报 selection_score 不参与排序。
+        if len({p.candidate_id for p in proposals}) != len(proposals):
+            raise CoreError("候选 candidate_id 必须唯一")
+        calibrated: Dict[str, Any] = {}
+        for p in proposals:
+            calibrated[p.candidate_id] = self.calibrator.calibrate_judgment(p.judgment)
+        scores: Dict[str, float] = {
+            p.candidate_id: self._candidate_score(calibrated[p.candidate_id], p)
+            for p in proposals
+        }
         ranked = sorted(
             proposals,
-            key=lambda p: (-float(p.selection_score), float(p.estimated_cost), p.candidate_id),
+            key=lambda p: (-scores[p.candidate_id], float(p.estimated_cost), p.candidate_id),
         )
         winner = ranked[0]
-        comp_count = self._record_comparisons(proposals, winner)
+        comp_count = self._record_comparisons(proposals, winner, scores)
 
         # 3. 概率校准（杜绝盲信模型原始口头概率）
-        cal_judgment = self.calibrator.calibrate_judgment(winner.judgment)
+        cal_judgment = calibrated[winner.candidate_id]
 
         # 4. 构造动作前世界状态预测（动作被拒或「不启动」时预期状态不变，仍保留预测供对比）
         predicted_state = prior_state.apply(winner.expected_patch)
@@ -221,9 +276,11 @@ class WorldModelEngine:
         )
 
         # 5. 提交 L0 治理微内核裁决与留痕（严禁夹带派生字段）
+        tool_args = winner.action.get("args") if isinstance(winner.action.get("args"), dict) else {}
         clean_action = {
             "name": winner.action.get("name", ""),
             "tool": winner.action.get("tool"),
+            "args": tool_args,
             "step_kind": winner.action.get("step_kind", "候选比较"),
         }
         if "eval_set_id" in winner.action:
@@ -256,20 +313,29 @@ class WorldModelEngine:
 
         # 6. 仅在 L0 放行且非「不启动」时，在隔离沙箱执行真实工具并观测世界
         tool_name = clean_action.get("tool")
-        tool_args = winner.action.get("args") if isinstance(winner.action.get("args"), dict) else {}
         exec_res = self.executor.execute_if_allowed(
             allowed=allowed, verdict=verdict, tool_name=tool_name, args=tool_args,
         )
-        if allowed and verdict != "不启动" and tool_name is not None:
+        executed = bool(allowed and verdict != "不启动" and tool_name is not None)
+        if executed:
             observed_state = self.env.apply_execution(
                 tool_name=tool_name, args=tool_args, exec_result=exec_res,
             )
             # 动作已放行并执行：对比预测状态与真实观测状态
             pred_for_error = prediction.predicted_state
+            outcome_kind = "executed"
         else:
-            # 动作被 L0 拒绝或一等选项「不启动」：环境不变，若预测原本假设了变更则产生偏差
+            # 动作被 L0 拒绝或一等选项「不启动」：环境不变。
+            # 误差始终比较「预测状态 vs 实际观测状态」；不再把「不启动」替换成
+            # prior_state 从而记为 0 误差（奖励不行动的偏差信号）。
             observed_state = self.env.current_state()
-            pred_for_error = prior_state if verdict == "不启动" else prediction.predicted_state
+            pred_for_error = prediction.predicted_state
+            if verdict == "不启动":
+                outcome_kind = "abstained"
+            elif not allowed:
+                outcome_kind = "gate_blocked"
+            else:
+                outcome_kind = "no_tool"
 
         err, diffs = compute_prediction_error(pred_for_error, observed_state)
         obs_ts = float(now) if now is not None else time.time()
@@ -334,4 +400,8 @@ class WorldModelEngine:
             prediction_error=err,
             exec_result=exec_res,
             imprint=imprint,
+            outcome_kind=outcome_kind,
+            calibrator_hash=self.calibrator_hash,
+            scorer_hash=self.judge_hash,
+            winner_score=float(scores[winner.candidate_id]),
         )

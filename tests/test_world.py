@@ -15,6 +15,12 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="replace")
+    except Exception:
+        pass
+
 from silicon_core import (  # noqa: E402
     CoreError, EnumViolation, Ledger, ToolDecl, ToolRegistry, canonical,
     digest, make_genesis,
@@ -103,6 +109,18 @@ def _world_specs():
         "probe_world": ToolSpec(ToolDecl("probe_world", "可逆"), probe_script, timeout_s=5.0),
         "apply_step": ToolSpec(ToolDecl("apply_step", "高风险"), apply_script, timeout_s=5.0),
     }
+
+
+def _fitted_cal():
+    """演示同款 8 样本标定器：校准后 0.88→~0.94（高于 0.6 阈值），0.3→~0.05。"""
+    cal = ProbabilityCalibrator()
+    cal.fit([
+        CalibrationSample(0.90, True), CalibrationSample(0.88, True),
+        CalibrationSample(0.85, True), CalibrationSample(0.80, True),
+        CalibrationSample(0.70, False), CalibrationSample(0.30, False),
+        CalibrationSample(0.20, False), CalibrationSample(0.15, False),
+    ])
+    return cal
 
 
 # ================================================================ 1. 世界状态与预测误差
@@ -361,6 +379,7 @@ def _t():
         backend=DeterministicSimBackend(),
         executor=GovernedExecutor(SubprocessSandbox(), _world_specs()),
         env=env,
+        calibrator=_fitted_cal(),
         selection_eval_set_id=crit.selection.set_id,
     )
     res = engine.run_cycle(
@@ -437,6 +456,7 @@ def _t():
                 backend=DeterministicSimBackend(),
                 executor=GovernedExecutor(SubprocessSandbox(), _world_specs()),
                 env=env,
+                calibrator=_fitted_cal(),
                 selection_eval_set_id=crit.selection.set_id,
             )
             res = engine.run_cycle(
@@ -461,11 +481,154 @@ def _t():
     # 第三方离线复算 SQLite 账本 + 锚文件 + 跨创世计数日志
     root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
     r = subprocess.run(
-        [sys.executable, os.path.join(root, "verify_ledger.py"),
+        [sys.executable, "-X", "utf8", os.path.join(root, "verify_ledger.py"),
          db_path, anchor_path, "--counter-log", counter_path],
-        capture_output=True, text=True,
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+# ================================================================ 7. v5.0：Phase 0 回归
+
+@check("【v5.0】未拟合校准器必须被拒绝（显式 allow_uncalibrated 才放行）")
+def _t():
+    crit = _world_crit(threshold=0.6)
+    sess = Session("s-uncal", crit, Ledger(genesis=make_genesis("g-uncal", 1.0)),
+                   _world_tools(), Hooks())
+    env = SimulatedWorkspaceEnv(WorldState.create(facts={"goal_achieved": False}))
+    kw = dict(session=sess, backend=DeterministicSimBackend(),
+              executor=GovernedExecutor(SubprocessSandbox(), _world_specs()),
+              env=env, selection_eval_set_id=crit.selection.set_id)
+    try:
+        WorldModelEngine(**kw)
+    except CoreError as exc:
+        assert "校准" in str(exc), str(exc)
+    else:
+        raise AssertionError("未拟合校准器竟然被接受")
+    try:
+        WorldModelEngine(**kw, allow_uncalibrated="false")
+    except CoreError:
+        pass
+    else:
+        raise AssertionError("allow_uncalibrated='false' 被当成放行")
+    try:
+        WorldModelEngine(**kw, calibrator=ProbabilityCalibrator(fitted=True))
+    except CoreError:
+        pass
+    else:
+        raise AssertionError("fitted=True 的恒等校准器（0 样本）被接受")
+    eng = WorldModelEngine(**kw, allow_uncalibrated=True)
+    assert eng.calibrator.fitted is False
+
+
+@check("【v5.0】候选排序不信任模型自报 selection_score，而用校准概率确定性评分")
+def _t():
+    crit = _world_crit(threshold=0.6)
+    led = Ledger(genesis=make_genesis("g-selfscore", 1.0))
+    sess = Session("s-selfscore", crit, led, _world_tools(),
+                   compose_hooks(make_hitl_guard(lambda a: True)))
+
+    def planner(**kw):
+        return [
+            CandidateProposal(
+                candidate_id="selfscore-high",
+                judgment=Choice("world_action", ("执行", "不启动"), "执行", 0.55),
+                action={"name": "探测", "tool": "probe_world",
+                        "args": {"target": "a"}, "step_kind": "候选比较"},
+                expected_patch=StatePatch.from_dict(
+                    {"set_facts": {"probed": True, "last_probed": "a"}}),
+                raw_prob=0.55, estimated_cost=0.0,
+                rationale="LLM 自报满分", selection_score=1.0),
+            CandidateProposal(
+                candidate_id="calibrated-high",
+                judgment=Choice("world_action", ("执行", "不启动"), "执行", 0.90),
+                action={"name": "推进", "tool": "apply_step",
+                        "args": {"goal": "g"}, "step_kind": "候选比较"},
+                expected_patch=StatePatch.from_dict(
+                    {"set_facts": {"step_applied": True, "goal_achieved": True}}),
+                raw_prob=0.90, estimated_cost=0.0,
+                rationale="校准后更高", selection_score=0.0),
+        ]
+
+    env = SimulatedWorkspaceEnv(WorldState.create(facts={"goal_achieved": False}))
+    engine = WorldModelEngine(
+        session=sess, backend=DeterministicSimBackend(planner=planner),
+        executor=GovernedExecutor(SubprocessSandbox(), _world_specs()),
+        env=env, calibrator=_fitted_cal(),
+        selection_eval_set_id=crit.selection.set_id)
+    res = engine.run_cycle(goal="pick_by_calibrated_prob", question_id="world_action",
+                           options=("执行", "不启动"), n_candidates=2, now=100.0)
+    assert res.winning_candidate_id == "calibrated-high", res.winning_candidate_id
+    assert res.allowed is True
+    assert abs(res.winner_score - round(engine.calibrator.calibrate(0.90), 6)) < 1e-9, res.winner_score
+    scores = {r["候选ID"]: r["得分"] for r in led.of_kind("候选比较")}
+    assert abs(scores["selfscore-high"] - round(engine.calibrator.calibrate(0.55), 6)) < 1e-9, scores
+    assert scores["calibrated-high"] == res.winner_score
+    assert all(r["判定器哈希"] == engine.judge_hash for r in led.of_kind("候选比较"))
+
+
+@check("【v5.0】「不启动」不再被记为 0 误差：预测有变更时 abstained 产生正误差")
+def _t():
+    crit = _world_crit(threshold=0.6)
+    led = Ledger(genesis=make_genesis("g-abstain", 1.0))
+    sess = Session("s-abstain", crit, led, _world_tools(), Hooks())
+
+    def planner(**kw):
+        return [CandidateProposal(
+            candidate_id="abstain-ghost",
+            judgment=Choice("world_action", ("执行", "不启动"), "不启动", 0.90),
+            action={"name": "不启动", "tool": None, "step_kind": "候选比较"},
+            expected_patch=StatePatch.from_dict({"set_facts": {"ghost": True}}),
+            raw_prob=0.90, estimated_cost=0.0,
+            rationale="预测会变但选择不启动", selection_score=0.99)]
+
+    env = SimulatedWorkspaceEnv(WorldState.create(facts={"goal_achieved": False}))
+    engine = WorldModelEngine(
+        session=sess, backend=DeterministicSimBackend(planner=planner),
+        executor=GovernedExecutor(SubprocessSandbox(), _world_specs()),
+        env=env, calibrator=_fitted_cal(),
+        selection_eval_set_id=crit.selection.set_id)
+    res = engine.run_cycle(goal="abstain_check", question_id="world_action",
+                           options=("执行", "不启动"), n_candidates=1, now=100.0)
+    assert res.verdict == "不启动" and res.allowed is True
+    assert res.outcome_kind == "abstained", res.outcome_kind
+    assert res.prediction_error > 0.0, res.prediction_error
+    assert env.current_state().facts_dict().get("ghost") is None
+
+
+@check("【v5.0】闸门动作输入携带 args；周期产物记录校准器/评分器哈希")
+def _t():
+    crit = _world_crit(threshold=0.6)
+    led = Ledger(genesis=make_genesis("g-args", 1.0))
+    seen = {}
+
+    def guard(action):
+        seen.update(action)
+        return HookResult(True, "ok")
+
+    sess = Session("s-args", crit, led, _world_tools(), compose_hooks(guard))
+
+    def planner(**kw):
+        return [CandidateProposal(
+            candidate_id="with-args",
+            judgment=Choice("world_action", ("执行", "不启动"), "执行", 0.90),
+            action={"name": "推进", "tool": "apply_step",
+                    "args": {"goal": "special"}, "step_kind": "候选比较"},
+            expected_patch=StatePatch.from_dict(
+                {"set_facts": {"step_applied": True, "goal_achieved": True}}),
+            raw_prob=0.90, estimated_cost=0.0, rationale="", selection_score=0.5)]
+
+    env = SimulatedWorkspaceEnv(WorldState.create(facts={"goal_achieved": False}))
+    engine = WorldModelEngine(
+        session=sess, backend=DeterministicSimBackend(planner=planner),
+        executor=GovernedExecutor(SubprocessSandbox(), _world_specs()),
+        env=env, calibrator=_fitted_cal(),
+        selection_eval_set_id=crit.selection.set_id)
+    res = engine.run_cycle(goal="args_visible", question_id="world_action",
+                           options=("执行", "不启动"), n_candidates=1, now=100.0)
+    assert seen.get("args", {}).get("goal") == "special", seen
+    assert res.calibrator_hash == engine.calibrator_hash
+    assert res.scorer_hash == engine.judge_hash
 
 
 if __name__ == "__main__":

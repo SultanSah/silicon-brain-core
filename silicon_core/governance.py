@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -126,7 +127,9 @@ class BudgetGuard:
         total = 0.0
         for r in self._ledger.of_kind("留痕"):
             c = r.get("cost", 0.0)
-            if isinstance(c, (int, float)) and not isinstance(c, bool) and math.isfinite(c):
+            # 只累计合法成本（非负有限数）；历史遗留的异常记录不得抵消已花费
+            if (isinstance(c, (int, float)) and not isinstance(c, bool)
+                    and math.isfinite(c) and c >= 0):
                 total += float(c)
         return total
 
@@ -278,12 +281,14 @@ class PublicWindow:
         return [o for o in self._objections_from(self.ledger)
                 if self._is_standing(o, self.ledger, self.change_fields)]
 
-    def close(self, now: float) -> str:
-        """窗口期满。返回 '生效' / '中止'。"""
+    def close(self, now: Optional[float] = None) -> str:
+        """窗口期满。返回 '生效' / '中止'。`now` 缺省取本地受信任时钟。"""
         if not math.isfinite(self.lower_bound) or self.lower_bound < 0:
             raise CoreError("窗口期下界锚非法（须有限非负）: %r" % self.lower_bound)
         if not math.isfinite(self.opened_at):
             raise CoreError("窗口开启时刻非法: %r" % self.opened_at)
+        if now is None:
+            now = time.time()
         if not math.isfinite(now):
             raise CoreError("当前时刻非法: %r" % now)
         if self.closed_at is not None:

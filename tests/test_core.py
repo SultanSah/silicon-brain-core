@@ -10,6 +10,13 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+# Windows 默认 GBK/cp1252 控制台无法编码 ✓：替换为 ?，不让汇总打印影响退出码。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="replace")
+    except Exception:
+        pass
+
 from silicon_core import (  # noqa: E402
     Authority, CLASS_A_PATHS, CoreError, EnumViolation, FieldMissing,
     FieldNotDerived, Ledger, Pin, PinViolation, Plugin, PluginRegistry,
@@ -1250,14 +1257,16 @@ def _t():
     led.append(_mk())
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(led.to_json())
-    r = subprocess.run([sys.executable, os.path.join(root, "verify_ledger.py"), path],
-                       capture_output=True, text=True)
+    r = subprocess.run([sys.executable, "-X", "utf8",
+                        os.path.join(root, "verify_ledger.py"), path],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
     assert r.returncode == 0, r.stdout + r.stderr
     led.records[0]["cost"] = 999.0        # 改内容不重算 → 导出后复算必须不通过
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(led.to_json())
-    r2 = subprocess.run([sys.executable, os.path.join(root, "verify_ledger.py"), path],
-                        capture_output=True, text=True)
+    r2 = subprocess.run([sys.executable, "-X", "utf8",
+                         os.path.join(root, "verify_ledger.py"), path],
+                        capture_output=True, text=True, encoding="utf-8", errors="replace")
     assert r2.returncode == 1, r2.stdout + r2.stderr
 
 
@@ -1696,8 +1705,9 @@ def _t():
 
     # 第三方 verify_ledger.py 直接复算 .db
     root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-    res = subprocess.run([sys.executable, os.path.join(root, "verify_ledger.py"), db],
-                         capture_output=True, text=True)
+    res = subprocess.run([sys.executable, "-X", "utf8",
+                          os.path.join(root, "verify_ledger.py"), db],
+                         capture_output=True, text=True, encoding="utf-8", errors="replace")
     assert res.returncode == 0, res.stdout + res.stderr
 
     # 直接篡改 SQLite 表内 JSON → verify 必须检出
@@ -1861,7 +1871,9 @@ def _t():
     if os.path.exists(anchor):
         os.remove(anchor)
     srv = serve_tcp("127.0.0.1", 0, {
-        "genesis": make_genesis("g-tcp-win", 1.0),
+        # 服务端用受信任时钟写 proposed_at / close(now)，窗口能否关闭只看
+        # 真实经过时间；这里下界锚设 0.0 以便立即关闭（窗口期为 0）。
+        "genesis": make_genesis("g-tcp-win", 0.0),
         "pubkey": _PUB, "gate": {"deny_tools": ["rm"]}, "anchor": anchor,
     })
     port = srv.server_address[1]
@@ -1882,7 +1894,7 @@ def _t():
             ob = rs.window_object(change_hash="CH1", field_path="th.q",
                                   objector="bob", evidence_ref="r1", evidence_hash=ev_hash)
             assert ob["standing"] is True
-            cl = rs.window_close("CH1", now=5.0)
+            cl = rs.window_close("CH1")
             assert cl["outcome"] == "中止"
             rok, _ = rs.window_replay("CH1")
             assert rok is True
@@ -1891,6 +1903,279 @@ def _t():
     finally:
         srv.shutdown()
         srv.server_close()
+
+# ================================================================ v5.0：Phase 0 回归
+
+@check("【v5.0/F1】公开窗口时间不可回填：本地 propose_change 用受信任时钟，远端忽略 proposed_at/now")
+def _t():
+    import time as _time
+    s = Session("s-f1", _crit(), Ledger(genesis=make_genesis("g-f1", 10.0)), _tools(), Hooks())
+    now0 = _time.time()
+    rec = s.propose_change(change_hash="H-L", field_path="th.q", old_value="0.5", new_value="0.2")
+    assert abs(rec["proposed_at"] - now0) < 5.0, rec["proposed_at"]
+    w = PublicWindow(s.ledger, "H-L")
+    assert abs(w.opened_at - rec["proposed_at"]) < 1e-9
+    try:
+        w.close(now=w.opened_at + 9.0)
+    except CoreError:
+        pass
+    else:
+        raise AssertionError("窗口期未满却关闭了")
+    assert w.close(now=w.opened_at + 10.0) == "生效"
+
+    art = session_artifact(_crit(), _tools())
+    sig = sign(canonical(art).encode("utf-8"), _PRIV)
+    rs = RemoteSession(art, sig, {"genesis": make_genesis("g-f1r", 3600.0),
+                                  "pubkey": _PUB, "gate": {}})
+    try:
+        r = rs.propose_change(change_hash="H-R", field_path="th.q",
+                              old_value="0.5", new_value="0.2", proposed_at=0.0)
+        assert r["record"]["proposed_at"] > 1_000_000_000, r["record"]["proposed_at"]
+        op = rs.window_open("H-R")
+        assert op["opened_at"] > 1_000_000_000 and op["lower_bound"] == 3600.0
+        try:
+            rs.window_close("H-R", now=op["opened_at"] + 3600.0)
+        except CoreError as exc:
+            assert "窗口期未满" in str(exc), str(exc)
+        else:
+            raise AssertionError("远端客户端回填 now 竟然关闭了未满窗口")
+    finally:
+        rs.close()
+
+
+@check("【v5.0/F2】负成本/双来源成本不得绕过预算熔断")
+def _t():
+    try:
+        make_record(authority=_auth(), gate_allowed=True, **_rec(cost=-1.0))
+    except EnumViolation:
+        pass
+    else:
+        raise AssertionError("负成本记录被接受")
+    for bad in (float("nan"), float("inf"), "1.0", True):
+        try:
+            make_record(authority=_auth(), gate_allowed=True, **_rec(cost=bad))
+        except EnumViolation:
+            continue
+        raise AssertionError("非法成本被接受: %r" % (bad,))
+
+    led = Ledger(genesis=make_genesis("g-bud2", 1.0))
+    hooks = compose_hooks(BudgetGuard(led, max_budget=0.05).check)
+    s = Session("s-bud2", _crit(), led, _tools(), hooks)
+    o1 = s.step_once(
+        judgment=Choice("q", ("甲",), "甲", 0.9),
+        action={"name": "步0", "tool": "rm", "step_kind": "候选比较", "cost": 0},
+        cost=-1000.0)
+    assert o1.allowed is True
+    assert led.of_kind("留痕")[0]["cost"] == 0.0, led.of_kind("留痕")[0]["cost"]
+    o2 = s.step_once(
+        judgment=Choice("q", ("甲",), "甲", 0.9),
+        action={"name": "步2", "tool": "rm", "step_kind": "候选比较", "cost": 0.06},
+        cost=0.0)
+    assert o2.allowed is False and "预算熔断" in o2.reason, o2.reason
+    try:
+        s.step_once(judgment=Choice("q", ("甲",), "甲", 0.9),
+                    action={"name": "负", "tool": "rm", "step_kind": "候选比较", "cost": -5})
+    except EnumViolation:
+        pass
+    else:
+        raise AssertionError("动作自带负成本被接受")
+
+
+@check("【v5.0/F3】SQLite 索引列篡改必须被 verify 与 verify_ledger 检出")
+def _t():
+    import sqlite3
+    import subprocess
+    import tempfile
+    td = tempfile.mkdtemp()
+    db = os.path.join(td, "idx.db")
+    c = _crit(limit=1)
+    st = SQLiteLedgerStore(db, genesis=make_genesis("g-idx", 1.0))
+    try:
+        s = Session("s-idx", c, st, _tools(), Hooks())
+        out = s.step_once(
+            judgment=Choice("q", ("甲",), "甲", 0.9),
+            action={"name": "确认", "tool": "read", "eval_set_id": c.holdout.set_id,
+                    "score": 0.9, "step_kind": "一次性确认"})
+        assert out.allowed is True and st.verify()[0] is True
+        assert st.count_holdout(c.holdout.set_id) == 1
+        conn = sqlite3.connect(db)
+        conn.execute("UPDATE ledger_records SET eval_set_role='择优', eval_set_id='tampered' WHERE seq=0")
+        conn.commit()
+        conn.close()
+        ok, where = st.verify()
+        assert ok is False and where == 0, (ok, where)
+        root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+        r = subprocess.run(
+            [sys.executable, "-X", "utf8", os.path.join(root, "verify_ledger.py"), db],
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
+        assert r.returncode == 1, r.stdout + r.stderr
+    finally:
+        st.close()
+
+
+@check("【v5.0/F4】anchor_log 建立后不可停用/替换")
+def _t():
+    import tempfile
+    td = tempfile.mkdtemp()
+    log = AnchorLog(os.path.join(td, "a.jsonl"))
+    s = Session("s-f4", _crit(), Ledger(genesis=make_genesis("g-f4", 1.0)), _tools(),
+                Hooks(), anchor_log=log)
+    try:
+        s.anchor_log = None
+    except CoreError:
+        pass
+    else:
+        raise AssertionError("anchor_log 可被置 None 停用")
+    try:
+        del s.anchor_log
+    except CoreError:
+        pass
+    else:
+        raise AssertionError("anchor_log 可被删除")
+
+
+@check("【v5.0/F5】run_loop 的 may_stop：允许停止才停，禁止/缺失则继续到 max_turns")
+def _t():
+    step = [{"judgment": Choice("q", ("甲",), "甲", 0.9),
+             "action": {"name": "读", "tool": "read", "step_kind": "候选比较"}}]
+
+    def _run(stop):
+        s = Session("s-f5", _crit(), Ledger(genesis=make_genesis("g-f5", 1.0)), _tools(),
+                    Hooks(stop=stop))
+        return run_loop(s, steps=step, max_turns=3)
+
+    assert len(_run(lambda st: HookResult(True, "允许停止"))) == 1
+    assert len(_run(lambda st: HookResult(False, "禁止停止"))) == 3
+    assert len(_run(None)) == 3
+
+
+@check("【v5.0/F6】终止后不得再写反对/窗口记录")
+def _t():
+    import time as _time
+    led = Ledger(genesis=make_genesis("g-f6", 1.0))
+    s = Session("s-f6", _crit(), led, _tools(), Hooks())
+    ev = s.step_once(judgment=Choice("q", ("甲",), "甲", 0.9),
+                     action={"name": "读", "tool": "read", "step_kind": "候选比较"}).rec_hash
+    s.propose_change(change_hash="H-F6", field_path="th.q", old_value="0.5", new_value="0.2")
+    w = PublicWindow(led, "H-F6")
+    s.terminate(termination_id="t-f6", reason="封存", triggered_by="op",
+                class_a_path="外部终止", terminated_at=1.0)
+    try:
+        w.submit(Objection("th.q", "H-F6", "alice", "ev", ev))
+    except CoreError:
+        pass
+    else:
+        raise AssertionError("终止后仍能提交反对")
+    try:
+        w.close(now=_time.time() + 10.0)
+    except CoreError:
+        pass
+    else:
+        raise AssertionError("终止后仍能关闭窗口写记录")
+
+
+@check("【v5.0/F7】DataCriterion 语义校验：畸形角色/相交集合/越界阈值一律拒绝")
+def _t():
+    import copy
+    art = session_artifact(_crit(), _tools())
+    base = copy.deepcopy(art)
+    base["criterion"]["payload"]["sets"]["holdout"]["role"] = "择优"
+    try:
+        DataCriterion.from_artifact(base)
+    except CoreError:
+        pass
+    else:
+        raise AssertionError("holdout 角色=择优 的产物被接受")
+
+    base = copy.deepcopy(art)
+    sets = base["criterion"]["payload"]["sets"]
+    sets["holdout"]["items"] = list(sets["selection"]["items"])
+    for slot in ("selection", "holdout", "calibration"):
+        s = sets[slot]
+        s["set_id"] = digest({"role": s["role"], "items": sorted(s["items"])})
+        s["content_key"] = digest({"items": sorted(s["items"])})
+        base["criterion"]["payload"][slot + "_id"] = s["set_id"]
+    try:
+        DataCriterion.from_artifact(base)
+    except CoreError:
+        pass
+    else:
+        raise AssertionError("三集合用例相交的产物被接受")
+
+    base = copy.deepcopy(art)
+    base["criterion"]["payload"]["thresholds"]["q"] = 1.5
+    try:
+        DataCriterion.from_artifact(base)
+    except CoreError:
+        pass
+    else:
+        raise AssertionError("越界阈值被接受")
+
+    payload = copy.deepcopy(art["criterion"]["payload"])
+    sets_bad = copy.deepcopy(payload["sets"])
+    sets_bad["holdout"]["role"] = "择优"
+    try:
+        DataCriterion(name="c", version="1.0", sets=sets_bad,
+                      thresholds=dict(payload["thresholds"]),
+                      counters=EvalCounters(limit=payload["holdout_limit"]),
+                      payload=payload)
+    except CoreError:
+        return
+    raise AssertionError("直接构造的畸形 DataCriterion 被接受")
+
+
+@check("【v5.0/F8】TCP 守护服务状态跨连接共享：重连被拒而不是静默丢账本/污染锚")
+def _t():
+    import tempfile
+    import threading
+    c = _crit()
+    tools = _tools()
+    art = session_artifact(c, tools)
+    sig = sign(canonical(art).encode("utf-8"), _PRIV)
+    td = tempfile.mkdtemp()
+    anchor = os.path.join(td, "tcp_shared_anchor.jsonl")
+    srv = serve_tcp("127.0.0.1", 0, {
+        "genesis": make_genesis("g-tcp-share", 1.0),
+        "pubkey": _PUB, "gate": {"deny_tools": ["rm"]}, "anchor": anchor,
+    })
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        rs1 = RemoteSession.connect_tcp("127.0.0.1", port, art, sig)
+        try:
+            rs1.step({"type": "Choice", "question_id": "q", "options": ["甲"],
+                      "picked": "甲", "prob": 0.9},
+                     {"name": "读", "tool": "read", "step_kind": "候选比较"})
+            ok, where, n = rs1.verify()
+            assert ok and n == 1, (ok, where, n)
+            exported = rs1.export()
+        finally:
+            rs1.close()
+        # 新连接不 attach 直接发 verify 也必须被拒（共享服务不得被任意连接复用）
+        import json as _json
+        import socket as _socket
+        raw = _socket.create_connection(("127.0.0.1", port), timeout=5)
+        try:
+            fh = raw.makefile("rw", encoding="utf-8", newline="\n")
+            fh.write(_json.dumps({"op": "verify"}) + "\n")
+            fh.flush()
+            resp = _json.loads(fh.readline() or "{}")
+        finally:
+            raw.close()
+        assert resp.get("ok") is False and "attach" in str(resp.get("error", "")), resp
+        try:
+            RemoteSession.connect_tcp("127.0.0.1", port, art, sig)
+        except CoreError as exc:
+            assert "已 attach" in str(exc), str(exc)
+        else:
+            raise AssertionError("重连竟然新建会话/丢账本")
+        a_ok, why = AnchorLog(anchor).verify(Ledger.from_json(exported))
+        assert a_ok, why
+        assert len(AnchorLog(anchor).entries()) == 1
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
 
 # ================================================================ 汇总
 

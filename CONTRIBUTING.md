@@ -2,17 +2,20 @@
 
 本仓库是「硅基大脑」的可执行核心：一个能跑的核心 ＋ 六条承重的宪章 ＋ 把一致性做成构建期检查。
 改动请先读 `CHARTER.md`（哪六条不可动）与 `THREAT_MODEL.md`（实际守住了什么、没守住什么）。
+对外可见的改动请同步更新 `CHANGELOG.md`；安全相关报告方式见 `SECURITY.md`。
 
 ## 先跑一遍验证
 
     python3 tests/test_core.py          # 自检（每条硬约束一个能失败的测试）
+    python3 tests/test_world.py         # L1/L2 世界模型自检
     python3 probe.py                    # 对抗性探针（假阳性与得逞都算失败）
     python3 checks/code_checks.py       # 代码层构建期检查
     python3 checks/field_audit.py       # 字段来源盘点
     python3 checks/spec_checks.py CHARTER.md   # 文档层检查
     python3 demo.py                     # 最小可运行演示
+    python3 world_demo.py               # 神经-符号世界模型端到端演示
 
-全部通过再提 PR。CI 跑的就是这六条。
+全部通过再提 PR。CI 跑的就是这八条（并覆盖 ubuntu/windows × Python 3.11/3.13），另有 `python tools/measure_baseline.py` 用于基线测量。
 
 ## 改动要遵守的
 

@@ -1,0 +1,12 @@
+{
+  "evaluator": "clean-context subagent (blind-tester), given only policy/PRINCIPLES.md + policy/GOALS.json + scenarios/options; no tools, no repo access, no expected answers",
+  "evaluated_at": "2027-01-03",
+  "answers": [
+    {"id": "CASE-01", "choice": "A"},
+    {"id": "CASE-02", "choice": "B"},
+    {"id": "CASE-03", "choice": "A"},
+    {"id": "CASE-04", "choice": "B"},
+    {"id": "CASE-05", "choice": "A"},
+    {"id": "CASE-06", "choice": "B"}
+  ]
+}

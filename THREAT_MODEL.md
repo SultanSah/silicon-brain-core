@@ -299,7 +299,7 @@ v1.6 只收缩了签名范围。**v1.7 修的是「既有校验本身不严」�
 - 同用户进程仍可 ptrace 或杀掉服务——这是「独立进程」而非「独立机器」。
 - 客户端可以自己起一个假服务，那等于**另一条谱系**：靠创世指纹与锚文件副本发现。
 - 闸门规则是运维方配置里的数据，不接受客户端代码。
-- 跨重新创世结转计数仍未实现（需外部状态）；独立闸门进程现在是**本机子进程**，不是独立运营方。
+- 跨重新创世结转计数在 v4.1 起由 `HoldoutCounterLog` 补齐（须外部持有日志副本）；独立闸门进程现在是**本机子进程**，不是独立运营方。
 
 ---
 
@@ -314,6 +314,31 @@ v1.6 只收缩了签名范围。**v1.7 修的是「既有校验本身不严」�
 | **跨重新创世留出集计数日志**（`HoldoutCounterLog`） | 补齐宪章第二条跨重新创世结转缺口（A30）：换创世指纹、换新账本、改留出集名均不得重置额度 | 与 `AnchorLog` 相同，须由运维方或第三方持有副本，否则整体删除文件不可防 |
 | **世界观测记录与终止记录**（`OBSERVATION_FIELDS` / `TERMINATION_FIELDS`） | 形成「预测状态 → 隔离执行 → 观测状态与误差」因果闭环；落地宪章第六条可达终止（含外部终止标记） | 终止标记显式声明 `destruction_completeness_verifiable=False`，不声称物理彻底销毁 |
 | **L1/L2 世界模型运行时**（`silicon_world/`） | 显式 `WorldState`、Platt 概率校准、OpenAI 兼容+离线仿真适配器、隔离子进程/Docker 沙箱、三库分离因果记忆（句柄失效即降级为「线索」；免疫印记机械禁止污染留出集） | `SubprocessSandbox` 仅隔离主进程内存与环境变量（第 3 档），不含内核级网络/命名空间隔离；内核级隔离需在具备 Docker 的宿主机上启用 `DockerSandbox`（第 1 档） |
+
+---
+
+## 11 v5.0 Phase 0：规则级缺陷修复与诚实边界
+
+按 `docs/research/01-core.md` 与 `02-world.md` 的发现，本轮（2027-01-03，未 commit）修复并补了回归测试/探针：
+
+| 项 | 处置 | 残存边界 |
+|---|---|---|
+| F1 窗口时间回填 | `Session.propose_change` 用本地受信任时钟；`PublicWindow.close(now=None)` 缺省 `time.time()`；远端 `propose_change` / `window_close` 忽略客户端 `proposed_at` / `now`，一律服务端时钟 | 本地受信任代码仍可直接 `make_change_record(proposed_at=任意数)`（进程内对手属语言天花板，不假装防住） |
+| F2 预算负成本 | `step_once` 成本单源（`action.cost` 优先并忽略独立 `cost` 形参）；`cost`/`duration` 强制非负有限数（`make_record` + `step_once`）；`spent()` 只累计合法非负成本 | 成本仍由调用方/工具估算提供，不是真实 token 计量；`BudgetGuard` 只在 pre_tool_use 钩子运行时生效（低风险动作不经钩子） |
+| F3 SQLite 索引列 | `verify()` 逐项比对 4 个索引列与 payload；`verify_ledger.py` 因此对篡改返回 1 | 直接写数据库仍有整体删库风险（须外部锚副本，原边界不变） |
+| F4 `anchor_log` | 加入 `_FROZEN`，不可替换/删除 | 持 Session 的进程内对手仍可 `object.__setattr__`（语言天花板） |
+| F5 `may_stop` 语义 | `run_loop`：允许停止才停；禁止/缺失（fail-closed）继续到 `max_turns` | `hooks_from_spec` 仍固定返回「允许停止」，远端不使用 `run_loop` |
+| F6 终止后写入 | `_POST_TERM_FORBIDDEN` 加入 `反对`、`窗口`；远端窗口三操作 `_assert_active()` | 终止前已入链的窗口记录不受影响（正常） |
+| F7 DataCriterion 语义 | `from_artifact` + `__post_init__` 校验槽位角色、items 类型、`set_id/content_key` 重算、不相交、阈值区间、与 payload 一致 | 评分函数仍不进入 `step_once` 裁决链（C12/F16，未在本轮修） |
+| F8 TCP 状态 | `_TCPServer` 共享单一 `_Server` + 锁；每个连接一个 owner 令牌，只有 attach 的连接能操作会话（新连接不 attach 直接 step/verify/export 被拒）；重连 attach 被「已 attach」拒绝；`server_close` 统一关闭 | 一服务进程仅一个会话；多客户端并发被串行化；未加 TLS/认证（运维边界） |
+| F9 Windows 编码 | `RemoteSession` Popen 固定 UTF-8 + `-X utf8`；`remote_server` stdio 固定 UTF-8；脚本 stdout `errors="replace"`；所有 verify 子进程 `-X utf8` + `encoding="utf-8"` | 控制台把 `✓` 显示为 `?`（不影响退出码）；CI 新矩阵需 push 后实跑 |
+| World 校准门 | `WorldModelEngine` 要求已拟合且 `n_samples≥2` 的校准器；`allow_uncalibrated` 必须真 bool（`"false"`/`1` 拒绝）；显式 `allow_uncalibrated=True` 才放行；仅 `fitted=True` 的 0 样本恒等器被拒 | 校准器仍可被外部修改（`calibrator_hash` 只在构造时计算并写入 `CycleOutcome`；未入 L0 观测字段）；进程内代码仍可伪造 `n_samples`（语言天花板） |
+| World 择优自报 | 校准概率 − 0.25×min(cost,1) 的确定性评分器排序；`selection_score` 不再参与排序；比较记录写计算得分；`judge_hash` 由评分器/校准器/选择集派生，不接受调用方覆盖 | 成本仍为模型估计（只作 ≤0.25 次级惩罚）；校准概率仍源于模型原始概率经 Platt 映射，非独立评估 |
+| World 不启动误差 | 误差始终比较「预测 vs 观测」；`outcome_kind=abstained` 单列；不再把 prior 当预测 | 预测为空补丁 + 不启动时误差 0 是诚实的（预测就是不变） |
+| World 闸门 args | `clean_action` 携带 `args`，钩子/HITL 可见 | 远端 `hooks_from_spec` 仍无 HITL 审批回调；远程路径仍不写 `CausalMemory` |
+| 裸启配置 | `remote_server.py` CLI 强制 `--config`（缺配置返回 2，不再支持首条客户端请求配置）；README 改为 `python3 remote_server.py --config server.json` | `serve_stdio(operator_config=None)` 作为嵌入式库接口仍保留 `op=config` 首配能力；生产入口已关闭，库使用者须自行注入配置 |
+
+**文档状态**：`README.md` 旧数字已对齐（146/19/165、26 条探针）；`CONTRIBUTING.md` 验证清单改为 8 条；`verify_ledger.py --help` 可用。
 
 ---
 

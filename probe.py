@@ -1,7 +1,13 @@
 # -*- coding: utf-8 -*-
 """对抗性探针（v2）：用新 API 复打，看修复是否真的拦住。"""
-import sys, os, subprocess, tempfile
+import copy, json, socket, sqlite3, sys, os, subprocess, tempfile, threading
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="replace")
+    except Exception:
+        pass
 
 from silicon_core import (Authority, CoreError, EnumViolation,
                           FieldNotDerived, Ledger, SetNotRegistered, ToolDecl,
@@ -11,12 +17,14 @@ from silicon_core import (Authority, CoreError, EnumViolation,
                           make_window_record)
 from silicon_core.trust import (AnchorLog, HoldoutCounterLog, TrustError,
                                 TrustRoot, find_openssl, session_artifact, sign)
-from silicon_core.remote import RemoteSession
+from silicon_core.remote import RemoteSession, serve_tcp
 from silicon_world.memory import ImmuneImprint
-from silicon_core.criterion import CriterionPlugin, EvalCounters, EvalSet
-from silicon_core.governance import Hooks, HookResult, Objection, PublicWindow
+from silicon_core.criterion import CriterionPlugin, DataCriterion, EvalCounters, EvalSet
+from silicon_core.governance import (BudgetGuard, Hooks, HookResult, Objection,
+                                     PublicWindow, compose_hooks)
 from silicon_core.judgment import Choice
 from silicon_core.session import Session, run_loop
+from silicon_core.storage import SQLiteLedgerStore
 
 def crit():
     return CriterionPlugin(
@@ -252,6 +260,125 @@ finally:
 # 攻击 14（L2 记忆层）：免疫印记试图污染留出集
 expect("免疫印记污染留出集", EnumViolation, ImmuneImprint,
        "imp-evil", "a" * 64, "b" * 64, 0.9, "drift", "确认")
+
+# 攻击 15（v5.0/F1）：客户端回填 proposed_at / now 试图零等待关闭公开窗口
+_rs2 = RemoteSession(_art, sign(canonical(_art).encode("utf-8"), _priv),
+                     {"genesis": make_genesis("g-time", 3600.0), "pubkey": _pub,
+                      "gate": {}})
+try:
+    _rs2.propose_change(change_hash="H-T", field_path="th.q",
+                        old_value="0.5", new_value="0.2", proposed_at=0.0)
+    _rs2.window_open("H-T")
+    expect("公开窗口时间回填（proposed_at/now）", CoreError,
+           _rs2.window_close, "H-T", now=5.0)
+finally:
+    _rs2.close()
+
+# 攻击 16（v5.0/F2）：负成本 / 双来源成本绕过预算
+expect("负成本记录写入", EnumViolation, make_record, authority=auth(),
+       gate_allowed=True, **base(cost=-1.0))
+_bled = Ledger(genesis=make_genesis("g-bud-probe", 1.0))
+_bhooks = compose_hooks(BudgetGuard(_bled, max_budget=0.05).check)
+_bs = Session("s-bud-probe", crit(), _bled, tools(), _bhooks)
+_b1 = _bs.step_once(judgment=Choice("q", ("甲",), "甲", 0.9),
+                    action={"name": "步0", "tool": "rm", "step_kind": "候选比较", "cost": 0},
+                    cost=-1000.0)
+_b2 = _bs.step_once(judgment=Choice("q", ("甲",), "甲", 0.9),
+                    action={"name": "步2", "tool": "rm", "step_kind": "候选比较", "cost": 500},
+                    cost=0.0)
+report("负成本/双来源成本绕过预算", _b2.allowed is False,
+       "记录 cost=%r, 第二步 allowed=%s" % (_bled.of_kind("留痕")[0]["cost"], _b2.allowed))
+
+# 攻击 17（v5.0/F3）：篡改 SQLite 索引列后 verify 仍通过、留出集额度被重置
+_kc = crit()
+_kdb = os.path.join(_kd, "probe_index_tamper.db")
+_store = SQLiteLedgerStore(_kdb, genesis=make_genesis("g-idx-probe", 1.0))
+try:
+    _ks = Session("s-idx-probe", _kc, _store, tools(), Hooks())
+    _ks.step_once(judgment=Choice("q", ("甲",), "甲", 0.9),
+                  action={"name": "确认", "tool": "read",
+                          "eval_set_id": _kc.holdout.set_id,
+                          "score": 0.9, "step_kind": "一次性确认"})
+    _conn = sqlite3.connect(_kdb)
+    _conn.execute("UPDATE ledger_records SET eval_set_role='择优', eval_set_id='x' WHERE seq=0")
+    _conn.commit()
+    _conn.close()
+    _ok, _where = _store.verify()
+    report("SQLite 索引列篡改后 verify 仍通过", not _ok, "verify=%r where=%r" % (_ok, _where))
+finally:
+    _store.close()
+
+# 攻击 18（v5.0/F5）：may_stop 语义反转（禁止停止反而结束循环）
+_ms = Session("s-ms", crit(), Ledger(genesis=make_genesis("g-ms", 1.0)), tools(),
+              Hooks(stop=lambda st: HookResult(False, "禁止停止")))
+_ms_step = [{"judgment": Choice("q", ("甲",), "甲", 0.9),
+             "action": {"name": "读", "tool": "read", "step_kind": "候选比较"}}]
+_ms_out = run_loop(_ms, steps=_ms_step, max_turns=3)
+report("may_stop 语义反转（禁止停止却提前结束）", len(_ms_out) == 3,
+       "禁止停止时执行了 %d 轮" % len(_ms_out))
+
+# 攻击 19（v5.0/F6）：终止后仍写反对 / 窗口记录
+_pt = Session("s-pt-probe", crit(), Ledger(genesis=make_genesis("g-pt-probe", 1.0)),
+              tools(), Hooks())
+_pt_ev = _pt.step_once(judgment=Choice("q", ("甲",), "甲", 0.9),
+                       action={"name": "读", "tool": "read", "step_kind": "候选比较"}).rec_hash
+_pt.propose_change(change_hash="H-PT", field_path="th.q", old_value="0.5", new_value="0.2")
+_wpt = PublicWindow(_pt.ledger, "H-PT")
+_pt.terminate(termination_id="pt-probe", reason="封存", triggered_by="op",
+              class_a_path="外部终止", terminated_at=1.0)
+expect("终止后写入反对记录", CoreError, _wpt.submit,
+       Objection("th.q", "H-PT", "alice", "ev", _pt_ev))
+
+# 攻击 20（v5.0/F8）：TCP 重连丢账本 / 锚冲突
+_tcp_anchor = os.path.join(_kd, "probe_tcp_shared.jsonl")
+_srv = serve_tcp("127.0.0.1", 0, {"genesis": make_genesis("g-tcp-probe", 1.0),
+                                   "pubkey": _pub, "gate": {"deny_tools": ["rm"]},
+                                   "anchor": _tcp_anchor})
+_port = _srv.server_address[1]
+threading.Thread(target=_srv.serve_forever, daemon=True).start()
+try:
+    _r1 = RemoteSession.connect_tcp("127.0.0.1", _port, _art,
+                                    sign(canonical(_art).encode("utf-8"), _priv))
+    try:
+        _r1.step({"type": "Choice", "question_id": "q", "options": ["甲"],
+                  "picked": "甲", "prob": 0.9},
+                 {"name": "读", "tool": "read", "step_kind": "候选比较"})
+        _n1 = _r1.verify()[2]
+    finally:
+        _r1.close()
+    _raw = socket.create_connection(("127.0.0.1", _port), timeout=5)
+    try:
+        _rf = _raw.makefile("rw", encoding="utf-8", newline="\n")
+        _rf.write(json.dumps({"op": "verify"}) + "\n")
+        _rf.flush()
+        _raw_resp = json.loads(_rf.readline() or "{}")
+    finally:
+        _raw.close()
+    _raw_rejected = (not _raw_resp.get("ok")) and ("attach" in str(_raw_resp.get("error", "")))
+    try:
+        _r2 = RemoteSession.connect_tcp("127.0.0.1", _port, _art,
+                                        sign(canonical(_art).encode("utf-8"), _priv))
+    except CoreError as e:
+        _rejected = "已 attach" in str(e)
+        _r2 = None
+    else:
+        _rejected = False
+    if _r2 is not None:
+        _r2.close()
+    report("TCP 重连丢账本/锚冲突/未 attach 复用会话",
+           _n1 == 1 and _rejected and _raw_rejected,
+           "first_len=%s, reconnect_rejected=%s, no_attach_rejected=%s"
+           % (_n1, _rejected, _raw_rejected))
+finally:
+    _srv.shutdown()
+    _srv.server_close()
+
+# 攻击 21（v5.0/F7）：畸形判据产物（holdout 角色改成择优）绕过留出集隔离
+_bad_art = copy.deepcopy(_art)
+_bad_art["criterion"]["payload"]["sets"]["holdout"]["role"] = "择优"
+expect("畸形判据产物（holdout 角色=择优）", CoreError,
+       DataCriterion.from_artifact, _bad_art)
+
 # 假阳性计数：抛了异常但不是目标守卫的，也算失败
 print("\n拦住 %d / %d（假阳性与得逞都算失败）" % (blocked, total))
 sys.exit(0 if blocked == total else 1)

@@ -14,6 +14,12 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="replace")
+    except Exception:
+        pass
+
 from silicon_core import (CHANGE_FIELDS, COMPARISON_FIELDS,  # noqa: E402
                           OBJECTION_FIELDS, OBSERVATION_FIELDS, RECORD_FIELDS,
                           TERMINATION_FIELDS, WINDOW_FIELDS, _DERIVED)

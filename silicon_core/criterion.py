@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Optional, Tuple
 
@@ -207,22 +208,37 @@ class DataCriterion:
         sets = payload.get("sets") if isinstance(payload, dict) else None
         if not isinstance(sets, dict) or set(sets) != {"selection", "holdout", "calibration"}:
             raise CoreError("判据载荷缺三个集合")
-        for slot, s in sets.items():
-            if not isinstance(s, dict) or set(s) != {"role", "items", "set_id", "content_key"}:
-                raise CoreError("集合 %s 的字段集非法" % slot)
+        for slot, key in (("selection", "selection_id"), ("holdout", "holdout_id"),
+                          ("calibration", "calibration_id")):
+            s = sets.get(slot)
+            if not isinstance(s, dict) or payload.get(key) != s.get("set_id"):
+                raise CoreError("判据载荷的 %s 与集合 %s 的 set_id 不一致" % (key, slot))
         thresholds = payload.get("thresholds")
         limit = payload.get("holdout_limit")
         if not isinstance(thresholds, dict) or type(limit) is not int or limit < 0:
             raise CoreError("判据载荷的阈值或确认上限非法")
-        if type(crit.get("name")) is not str or type(crit.get("version")) is not str:
+        if (type(crit.get("name")) is not str or not crit.get("name")
+                or type(crit.get("version")) is not str or not crit.get("version")):
             raise CoreError("判据产物缺 name / version")
-        return cls(name=crit["name"], version=crit["version"],
-                   sets={k: dict(v) for k, v in sets.items()},
-                   thresholds=dict(thresholds),
-                   counters=EvalCounters(limit=limit),
-                   payload=dict(payload))
+        rebuilt = cls(name=crit["name"], version=crit["version"],
+                      sets={k: dict(v) for k, v in sets.items()},
+                      thresholds=dict(thresholds),
+                      counters=EvalCounters(limit=limit),
+                      payload=dict(payload))
+        _validate_data_sets(rebuilt.sets, rebuilt.thresholds, rebuilt.counters.limit)
+        return rebuilt
 
     def __post_init__(self) -> None:
+        # 语义校验：本地直接构造 DataCriterion（trust=None 路径）也不得绕过三集合纪律。
+        if not isinstance(self.payload, dict):
+            raise CoreError("DataCriterion.payload 必须是对象")
+        _validate_data_sets(self.sets, self.thresholds, self.counters.limit)
+        if canonical(self.payload.get("sets")) != canonical(self.sets):
+            raise CoreError("DataCriterion.sets 与签名载荷不一致")
+        if canonical(self.payload.get("thresholds")) != canonical(self.thresholds):
+            raise CoreError("DataCriterion.thresholds 与签名载荷不一致")
+        if self.payload.get("holdout_limit") != self.counters.limit:
+            raise CoreError("DataCriterion.holdout_limit 与计数器上限不一致")
         object.__setattr__(self, "_payload_at_creation", canonical(self.payload))
 
     def unchanged(self) -> bool:
@@ -251,3 +267,48 @@ class DataCriterion:
         # 载荷原样返回：重建出的插件指纹必须与签名产物一致
         return Plugin(name=self.name, version=self.version, kind="判据",
                       payload=self.payload, source=source)
+
+
+_DATA_ROLES = {"selection": "择优", "holdout": "确认", "calibration": "标定"}
+
+
+def _validate_data_sets(sets: Any, thresholds: Any, limit: Any) -> None:
+    """三集合的语义校验：角色槽位、用例类型、内容派生身份与两两不相交。
+
+    只查字段存在性时，签出「holdout 角色=择优」或「两集合用例相交」的畸形产物
+    就能把留出集得分放回候选比较（F7）。
+    """
+    if not isinstance(sets, dict) or set(sets) != set(_DATA_ROLES):
+        raise CoreError("判据集合必须恰好是 selection / holdout / calibration 三个槽位")
+    seen: Dict[str, set] = {}
+    for slot, role in _DATA_ROLES.items():
+        s = sets[slot]
+        if not isinstance(s, dict) or set(s) != {"role", "items", "set_id", "content_key"}:
+            raise CoreError("集合 %s 的字段集非法" % slot)
+        if s["role"] != role:
+            raise CoreError("集合 %s 的角色必须是 %s，实得 %r" % (slot, role, s["role"]))
+        items = s["items"]
+        if not isinstance(items, (list, tuple)) or not all(type(x) is str for x in items):
+            raise CoreError("集合 %s 的 items 必须是字符串列表" % slot)
+        if s["set_id"] != digest({"role": role, "items": sorted(items)}):
+            raise CoreError("集合 %s 的 set_id 与 role/items 不一致" % slot)
+        if s["content_key"] != digest({"items": sorted(items)}):
+            raise CoreError("集合 %s 的 content_key 与 items 不一致" % slot)
+        seen[slot] = set(items)
+    names = ("selection", "holdout", "calibration")
+    for i in range(len(names)):
+        for j in range(i + 1, len(names)):
+            overlap = seen[names[i]] & seen[names[j]]
+            if overlap:
+                raise CoreError("集合 %s 与 %s 的用例相交（%s），必须互不相交"
+                                % (names[i], names[j], sorted(overlap)))
+    if not isinstance(thresholds, dict):
+        raise CoreError("thresholds 必须是对象")
+    for k, v in thresholds.items():
+        if type(k) is not str or not k:
+            raise CoreError("阈值键必须是非空字符串")
+        if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                or not math.isfinite(float(v)) or not (0.0 <= float(v) <= 1.0):
+            raise CoreError("阈值 %s 必须是 [0,1] 内的有限数，实得 %r" % (k, v))
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        raise CoreError("确认上限必须是非负整数")

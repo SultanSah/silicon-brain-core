@@ -30,12 +30,23 @@ from silicon_core.remote import serve_stdio, serve_tcp  # noqa: E402
 
 
 def main(argv=None) -> int:
+    # 客户端（RemoteSession）固定按 UTF-8 收发 JSON；服务端 stdio 也固定 UTF-8，
+    # 避免 Windows 默认码页（GBK/cp1252）下父子进程编码错位。
+    for stream in (sys.stdin, sys.stdout):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     parser = argparse.ArgumentParser(description="硅基大脑进程外账本与闸门服务")
     parser.add_argument("--config", help="运维方 JSON 配置文件路径（启动后锁定，客户端不可修改）")
     parser.add_argument("--tcp", help="以独立本地守护进程监听 host:port（须配合 --config）")
     args = parser.parse_args(argv)
 
     op_cfg = None
+    if not args.config:
+        # 不再支持「首条客户端请求给出配置」的裸启模式：客户端会因此拿到设置公钥/路径的权力。
+        sys.stderr.write("错误：必须先以 --config 注入并锁定运维方配置（创世/公钥/闸门/账本与锚路径）\n")
+        return 2
     if args.config:
         with open(args.config, encoding="utf-8") as fh:
             op_cfg = json.load(fh)

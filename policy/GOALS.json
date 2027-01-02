@@ -1,0 +1,103 @@
+{
+  "schema_version": "1.0.0",
+  "project": "silicon-brain-core · 垂直世界模型工厂",
+  "north_star": {
+    "name": "首个垂直域包从数据接入到一次性通过留出集验收的工作日数（越短越好）",
+    "metric_key": "domain_pack_time_to_holdout_days",
+    "operator": "<=",
+    "target": 10,
+    "measurement": "python tools/measure_baseline.py；读取 policy/domain_packs.json 中首个通过一次性 holdout 验收的域包 intake_date 与 holdout_passed_date 之差（当前尚无域包 → UNMEASURED）"
+  },
+  "subsystems": [
+    {
+      "id": "S1",
+      "name": "L0 治理内核自检通过数不退化",
+      "metric_key": "core_selftest_passed",
+      "operator": ">=",
+      "target": 146,
+      "unit": "项",
+      "measurement": "python tools/measure_baseline.py（解析 tests/test_core.py 输出「通过 N 项」）"
+    },
+    {
+      "id": "S2",
+      "name": "L1/L2 世界模型运行时自检通过数不退化",
+      "metric_key": "world_selftest_passed",
+      "operator": ">=",
+      "target": 19,
+      "unit": "项",
+      "measurement": "python tools/measure_baseline.py（解析 tests/test_world.py 输出「通过 N 项」）"
+    },
+    {
+      "id": "S3",
+      "name": "对抗探针拦截数（安全红线）",
+      "metric_key": "probes_blocked",
+      "operator": ">=",
+      "target": 26,
+      "unit": "条",
+      "measurement": "python tools/measure_baseline.py（解析 probe.py 输出「拦住 N / M」）"
+    },
+    {
+      "id": "S4",
+      "name": "构建期检查脚本通过数",
+      "metric_key": "build_checks_passed",
+      "operator": "==",
+      "target": 3,
+      "unit": "个脚本",
+      "measurement": "python tools/measure_baseline.py（code_checks.py、field_audit.py、spec_checks.py CHARTER.md 三个退出码为 0 的个数）"
+    },
+    {
+      "id": "S5",
+      "name": "端到端演示可运行性",
+      "metric_key": "e2e_demos_exit_zero",
+      "operator": "==",
+      "target": 2,
+      "unit": "个演示",
+      "measurement": "python tools/measure_baseline.py（demo.py 与 world_demo.py 退出码为 0 的个数）"
+    },
+    {
+      "id": "S6",
+      "name": "校准后 ECE 红线（当前 8 样本演示标定集）",
+      "metric_key": "demo_ece_after",
+      "operator": "<=",
+      "target": 0.1,
+      "unit": "ECE",
+      "measurement": "python tools/measure_baseline.py（解析 world_demo.py 输出「ECE before → after」的 after）"
+    },
+    {
+      "id": "S7",
+      "name": "README 旧数字宣称清零（文档与实测一致）",
+      "metric_key": "readme_stale_claim_occurrences",
+      "operator": "==",
+      "target": 0,
+      "unit": "处",
+      "measurement": "python tools/measure_baseline.py（count_readme_stale_claims：131 项 / 13 条探针等旧数字出现次数）"
+    },
+    {
+      "id": "S8",
+      "name": "五题盲测放权线（全对才授权，见 evals/）",
+      "metric_key": "blind_eval_pass_rate",
+      "operator": "==",
+      "target": 1.0,
+      "unit": "比例",
+      "measurement": "python tools/measure_baseline.py（evals/CASES.json 与 evals/ANSWERS.json 精确匹配比例）"
+    },
+    {
+      "id": "S9",
+      "name": "真实域基准的预测误差（替代演示级 0.1667）",
+      "metric_key": "benchmark_prediction_error",
+      "operator": "<=",
+      "target": 0.05,
+      "unit": "归一化误差",
+      "measurement": "尚未存在基准（policy/benchmarks.json 缺省 → UNMEASURED）；基准落地后由 benchmark 脚本写入"
+    },
+    {
+      "id": "S10",
+      "name": "每步治理开销占比（账本+验签+锚定 / 总决策时延）",
+      "metric_key": "governance_overhead_ratio",
+      "operator": "<=",
+      "target": 0.1,
+      "unit": "比例",
+      "measurement": "尚未插桩（benchmarks/latency.py 缺省 → UNMEASURED）；插桩后写入"
+    }
+  ]
+}

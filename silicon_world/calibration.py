@@ -122,12 +122,17 @@ class ProbabilityCalibrator:
     """纯标准库 Platt Scaling 概率校准器（带 L2 正则，防小样本过拟合）。"""
 
     def __init__(self, slope: float = 1.0, intercept: float = 0.0,
-                 fitted: bool = False) -> None:
+                 fitted: bool = False, n_samples: int = 0) -> None:
         if not math.isfinite(slope) or not math.isfinite(intercept):
             raise CoreError("校准参数必须是有限浮点数")
+        if type(fitted) is not bool:
+            raise CoreError("fitted 必须是 bool")
+        if isinstance(n_samples, bool) or not isinstance(n_samples, int) or n_samples < 0:
+            raise CoreError("n_samples 必须是非负整数")
         self.slope = float(slope)
         self.intercept = float(intercept)
-        self.fitted = bool(fitted)
+        self.fitted = fitted
+        self.n_samples = int(n_samples)
 
     def fit(self, samples: Sequence[CalibrationSample], *,
             l2: float = 1e-2, steps: int = 400, lr: float = 0.1) -> CalibrationReport:
@@ -162,6 +167,7 @@ class ProbabilityCalibrator:
         self.slope = a
         self.intercept = b
         self.fitted = True
+        self.n_samples = len(samples)
 
         cal_probs = [self.calibrate(p) for p in raw_probs]
         return CalibrationReport(
@@ -207,7 +213,8 @@ class ProbabilityCalibrator:
         raise CoreError("不支持校准的判断类型: %r" % type(judgment))
 
     def to_dict(self) -> Dict[str, Any]:
-        return {"slope": self.slope, "intercept": self.intercept, "fitted": self.fitted}
+        return {"slope": self.slope, "intercept": self.intercept,
+                "fitted": self.fitted, "n_samples": self.n_samples}
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ProbabilityCalibrator":
@@ -215,4 +222,5 @@ class ProbabilityCalibrator:
             slope=float(data["slope"]),
             intercept=float(data["intercept"]),
             fitted=bool(data["fitted"]),
+            n_samples=int(data.get("n_samples", 0)),
         )

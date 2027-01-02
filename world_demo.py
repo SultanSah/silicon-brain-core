@@ -13,6 +13,12 @@ import threading
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="replace")
+    except Exception:
+        pass
+
 from silicon_core import (  # noqa: E402
     ToolDecl, ToolRegistry, canonical, make_genesis,
 )
@@ -161,9 +167,10 @@ def main() -> int:
     # 第三方离线复算 SQLite 账本 + 锚文件 + 跨创世计数日志
     print("\n[6] 第三方复算（verify_ledger.py）:")
     r = subprocess.run(
-        [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "verify_ledger.py"),
+        [sys.executable, "-X", "utf8",
+         os.path.join(os.path.dirname(os.path.abspath(__file__)), "verify_ledger.py"),
          db_path, anchor_path, "--counter-log", counter_path],
-        capture_output=True, text=True,
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     for ln in r.stdout.strip().splitlines():
         print("   ", ln)

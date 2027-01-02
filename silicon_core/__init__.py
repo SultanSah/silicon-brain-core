@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -280,6 +281,12 @@ def make_record(*, authority: "Authority",
     criterion = authority.criterion
     tools = authority.tools
 
+    # cost / duration 必须是非负有限数——红队证明负成本可以使链上累计花费下降、
+    # 从而绕过 BudgetGuard（F2）；非数值/NaN 会被 spent() 静默跳过。
+    for k in ("cost", "duration"):
+        if not _finite_nonneg(rec[k]):
+            raise EnumViolation("%s 必须是非负有限数，实得 %r" % (k, rec[k]))
+
     # gate_allowed 必须是真 bool——红队证明 "false"、[0]、{"no":1} 都被当 truthy，
     # 被拦下的动作因此被记成「完成」（C-8）。
     if not isinstance(gate_allowed, bool):
@@ -527,8 +534,10 @@ def make_termination_record(**kw: Any) -> Dict[str, Any]:
 
 # ---------------------------------------------------------------- 哈希链
 
-#: 终止后禁止继续写入的活跃动作记录类别
-_POST_TERM_FORBIDDEN = frozenset({"留痕", "候选比较", "观测", "变更", "终止"})
+#: 终止后禁止继续写入的活跃动作记录类别。
+#: 终止是「不可逆封存」：连补交反对/窗口结果都不允许（F6）。
+_POST_TERM_FORBIDDEN = frozenset({"留痕", "候选比较", "观测", "变更", "终止",
+                                  "反对", "窗口"})
 
 
 @dataclass

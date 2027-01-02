@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import urllib.error
 import urllib.request
@@ -128,11 +129,16 @@ def _parse_proposal_json(
         raw_prob = 0.0
 
     try:
-        est_cost = max(0.0, float(obj.get("estimated_cost", 0.0)))
+        est_cost = float(obj.get("estimated_cost", 0.0))
+        # 非有限/负成本按最保守的 1.0（评分器给满额成本惩罚）处理，不洗成 0（看起来免费）。
+        if not math.isfinite(est_cost) or est_cost < 0:
+            est_cost = 1.0
     except (TypeError, ValueError):
-        est_cost = 0.0
+        est_cost = 1.0
     try:
         sel_score = float(obj.get("selection_score", raw_prob))
+        if not math.isfinite(sel_score):
+            sel_score = 0.0
     except (TypeError, ValueError):
         sel_score = 0.0
 

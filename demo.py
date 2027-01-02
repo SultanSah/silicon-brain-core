@@ -10,6 +10,12 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="replace")
+    except Exception:
+        pass
+
 from silicon_core import (Ledger, PluginRegistry, ToolDecl,  # noqa: E402
                           ToolRegistry, make_record)
 from silicon_core.criterion import CriterionPlugin, EvalCounters, EvalSet  # noqa: E402

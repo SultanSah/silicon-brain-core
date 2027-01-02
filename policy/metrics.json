@@ -1,0 +1,26 @@
+{
+  "measured_at": "2027-01-03T04:17:14+08:00",
+  "repo_commit": "131af4d",
+  "platform": "Python 3.13.14 / win32",
+  "metrics": {
+    "core_selftest_passed": 146,
+    "world_selftest_passed": 19,
+    "probes_blocked": 26,
+    "build_checks_passed": 3,
+    "e2e_demos_exit_zero": 2,
+    "demo_ece_before": 0.24,
+    "demo_ece_after": 0.1249,
+    "demo_brier_before": 0.0912,
+    "demo_brier_after": 0.0477,
+    "demo_prediction_error": 0.1667,
+    "readme_stale_claim_occurrences": 0,
+    "blind_eval_pass_rate": 1.0
+  },
+  "notes": {
+    "unmeasured": [
+      "domain_pack_time_to_holdout_days（尚无垂直域包，north star 记 UNMEASURED）",
+      "benchmark_prediction_error（尚无真实域基准）",
+      "governance_overhead_ratio（尚无延迟基准）"
+    ]
+  }
+}

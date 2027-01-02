@@ -8,13 +8,15 @@
 """
 from __future__ import annotations
 
+import math
+import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from . import (
-    Authority, CoreError, FieldNotDerived, Ledger, Pin, PinViolation,
-    ToolRegistry, make_comparison_record, make_observation_record,
-    make_record, make_termination_record,
+    Authority, CoreError, EnumViolation, FieldNotDerived, Ledger, Pin, PinViolation,
+    ToolRegistry, make_change_record, make_comparison_record,
+    make_observation_record, make_record, make_termination_record,
 )
 from .criterion import CriterionPlugin, DataCriterion
 from .governance import Hooks, SandboxTier
@@ -63,7 +65,7 @@ class Session:
 
     #: 建立后不可替换
     _FROZEN = ("criterion", "tools", "authority", "trust", "ledger", "hooks",
-               "sandbox_tier", "counter_log", "_judgments")
+               "sandbox_tier", "counter_log", "anchor_log", "_judgments")
 
     def __setattr__(self, name: str, value: Any) -> None:
         if name in self._FROZEN and name in self.__dict__:
@@ -184,6 +186,19 @@ class Session:
         self._assert_active()
         step = self.step + 1
 
+        # 成本单源：action 自带 cost 时以 action.cost 为准，忽略独立 cost 形参。
+        # 红队证明：action.cost 与记录 cost 来源不一致时，负的成本形参可以使
+        # 链上累计花费下降，从而绕过 BudgetGuard（F2）。
+        raw_cost = action.get("cost", cost)
+        if (isinstance(raw_cost, bool) or not isinstance(raw_cost, (int, float))
+                or not math.isfinite(float(raw_cost)) or float(raw_cost) < 0):
+            raise EnumViolation("动作 cost 必须是非负有限数，实得 %r" % (raw_cost,))
+        cost = float(raw_cost)
+        if (isinstance(duration, bool) or not isinstance(duration, (int, float))
+                or not math.isfinite(float(duration)) or float(duration) < 0):
+            raise EnumViolation("duration 必须是非负有限数，实得 %r" % (duration,))
+        duration = float(duration)
+
         qid = getattr(judgment, "question_id", "?")
         threshold = self.criterion.threshold_of(qid)
         if threshold is None:
@@ -258,6 +273,20 @@ class Session:
         """写入一条候选比较记录（强制仅使用选择集 role=择优）。"""
         self._assert_active()
         rec = make_comparison_record(authority=self.authority, **kw)
+        self.ledger.append(rec)
+        self._auto_anchor()
+        return rec
+
+    # ---- 放宽类变更入链（时间戳由受信任时钟写入，提案方不得回填）----
+    def propose_change(self, *, change_hash: str, field_path: str,
+                       old_value: str, new_value: str) -> Dict[str, Any]:
+        """入链一条字段级变更记录；`proposed_at` 由本地受信任时钟写入。"""
+        self._assert_active()
+        rec = make_change_record(
+            change_hash=change_hash, field_path=field_path,
+            old_value=old_value, new_value=new_value,
+            proposed_at=time.time(),
+        )
         self.ledger.append(rec)
         self._auto_anchor()
         return rec
@@ -371,6 +400,8 @@ def run_loop(session: Session, *, steps: List[Dict[str, Any]],
                 return outcomes
             if not out.allowed:
                 return outcomes
-        if not session.may_stop({"turn": turn, "outcomes": len(outcomes)}):
+        # may_stop 的语义是「是否允许停止」：允许 → 停止本轮循环；
+        # 不允许 / 钩子缺失（fail-closed）→ 继续下一 turn（直到 max_turns）。
+        if session.may_stop({"turn": turn, "outcomes": len(outcomes)}):
             return outcomes
     return outcomes

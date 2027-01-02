@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 400" width="1200" height="400" role="img" aria-label="硅基大脑 · 可执行核心与开源共创宪章">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 460" width="1200" height="460" role="img" aria-label="硅基大脑 · 可验证治理内核与垂直世界模型工厂">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0%" stop-color="#090D22"/>
@@ -14,28 +14,36 @@
       <stop offset="100%" stop-color="#C4B5FD"/>
     </linearGradient>
   </defs>
-  <rect width="1200" height="400" fill="url(#bg)"/>
-  <rect width="1200" height="400" fill="url(#glow)"/>
+  <rect width="1200" height="460" fill="url(#bg)"/>
+  <rect width="1200" height="460" fill="url(#glow)"/>
   <g stroke="#FFFFFF" stroke-opacity="0.05" stroke-width="1">
-    <path d="M0 80H1200M0 160H1200M0 240H1200M0 320H1200"/>
-    <path d="M120 0V400M280 0V400M440 0V400M600 0V400M760 0V400M920 0V400M1080 0V400"/>
+    <path d="M0 80H1200M0 160H1200M0 240H1200M0 320H1200M0 400H1200"/>
+    <path d="M120 0V460M280 0V460M440 0V460M600 0V460M760 0V460M920 0V460M1080 0V460"/>
   </g>
   <g fill="none" stroke="url(#chain)" stroke-width="2.5" stroke-opacity="0.85">
-    <path d="M700 316 L782 260 L872 282 L962 214 L1062 232 L1146 158"/>
+    <path d="M720 292 L800 240 L888 262 L976 196 L1060 214 L1138 146"/>
   </g>
   <g fill="#0A0F24" stroke="url(#chain)" stroke-width="2.5">
-    <circle cx="700" cy="316" r="7"/>
-    <circle cx="782" cy="260" r="7"/>
-    <circle cx="872" cy="282" r="7"/>
-    <circle cx="962" cy="214" r="7"/>
-    <circle cx="1062" cy="232" r="7"/>
-    <circle cx="1146" cy="158" r="9"/>
+    <circle cx="720" cy="292" r="7"/>
+    <circle cx="800" cy="240" r="7"/>
+    <circle cx="888" cy="262" r="7"/>
+    <circle cx="976" cy="196" r="7"/>
+    <circle cx="1060" cy="214" r="7"/>
+    <circle cx="1138" cy="146" r="9"/>
   </g>
-  <circle cx="1146" cy="158" r="18" fill="#A78BFA" fill-opacity="0.18"/>
+  <circle cx="1138" cy="146" r="18" fill="#A78BFA" fill-opacity="0.18"/>
   <g font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC','Source Han Sans SC',sans-serif">
-    <text x="72" y="176" font-size="80" font-weight="700" fill="#FFFFFF" letter-spacing="4">硅基大脑</text>
-    <text x="72" y="232" font-size="30" fill="#C7D2FE">可执行核心 · 开源共创宪章</text>
-    <text x="72" y="284" font-size="20" fill="#94A3B8">判据是插件，会话钉住 · 记录字段齐备才写得进去 · 信任边界移出进程</text>
-    <text x="72" y="348" font-size="16" fill="#7C89C9" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">core v4.0 · MIT · Python 3.11 · 仅标准库</text>
+    <rect x="1010" y="34" width="118" height="34" rx="17" fill="#FFFFFF" fill-opacity="0.06" stroke="#C4B5FD" stroke-opacity="0.55"/>
+    <text x="1069" y="56" text-anchor="middle" font-size="14" fill="#C4B5FD" letter-spacing="1">CAC-Lab</text>
+    <text x="72" y="148" font-size="78" font-weight="700" fill="#FFFFFF" letter-spacing="4">硅基大脑</text>
+    <text x="72" y="198" font-size="28" fill="#C7D2FE">可验证治理内核 · 垂直世界模型工厂</text>
+    <text x="72" y="242" font-size="18" fill="#A5B4FC">预测 → 校准 → 裁决 → 隔离执行 → 观测 → 误差入链</text>
+    <text x="72" y="284" font-size="16" fill="#93C5FD" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">146 + 19 项自检 · 26 条对抗探针 · 0 第三方依赖</text>
+    <text x="72" y="314" font-size="15" fill="#7C89C9" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">v5.0 Phase 0 · MIT · Python 3.11+ · ubuntu × windows</text>
+  </g>
+  <line x1="72" y1="356" x2="1128" y2="356" stroke="#FFFFFF" stroke-opacity="0.14"/>
+  <g font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC','Source Han Sans SC',sans-serif">
+    <text x="72" y="392" font-size="14" fill="#CBD5E1">发起：蔚蓝量子星投资控股集团 × 深圳浑沌数字化实验室科技有限公司（CDL）</text>
+    <text x="72" y="418" font-size="14" fill="#94A3B8">Ceruleon Agent Core 联合实验室（CAC-Lab）共同推进本开源项目</text>
   </g>
 </svg>

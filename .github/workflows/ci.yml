@@ -4,27 +4,42 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.11", "3.13"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python-version }}
       - name: L0 核心自检
-        run: python3 tests/test_core.py
+        run: python tests/test_core.py
       - name: L1/L2 世界模型运行时自检
-        run: python3 tests/test_world.py
+        run: python tests/test_world.py
       - name: 对抗性探针
-        run: python3 probe.py
+        run: python probe.py
       - name: 代码层构建期检查
-        run: python3 checks/code_checks.py
+        run: python checks/code_checks.py
       - name: 字段来源盘点
-        run: python3 checks/field_audit.py
+        run: python checks/field_audit.py
       - name: 文档层检查
-        run: python3 checks/spec_checks.py CHARTER.md
+        run: python checks/spec_checks.py CHARTER.md
       - name: L0 最小演示
-        run: python3 demo.py
+        run: python demo.py
       - name: 神经-符号世界模型端到端演示
-        run: python3 world_demo.py
+        run: python world_demo.py
+      - name: 基线测量（不写文件）
+        run: python tools/measure_baseline.py --no-write

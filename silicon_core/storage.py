@@ -254,12 +254,16 @@ class SQLiteLedgerStore:
         """逐条重算内容哈希、链哈希、序号连续性、列一致性与终止约束。"""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT seq, kind, rec_hash, prev_hash, chain_hash, payload_json "
+                "SELECT seq, kind, rec_hash, prev_hash, chain_hash, "
+                "       eval_set_id, eval_set_role, change_hash, action_rec_hash, "
+                "       payload_json "
                 "FROM ledger_records ORDER BY seq ASC"
             ).fetchall()
         prev = self._genesis
         terminated = False
-        for i, (seq, stored_kind, col_rec, col_prev, col_chain, payload_json) in enumerate(rows):
+        for i, (seq, stored_kind, col_rec, col_prev, col_chain,
+                col_eval_id, col_eval_role, col_change, col_action,
+                payload_json) in enumerate(rows):
             if seq != i:
                 return False, i
             try:
@@ -292,6 +296,14 @@ class SQLiteLedgerStore:
             rec_h = digest(body)
             if rec_h != e.get("rec_hash") or rec_h != col_rec:
                 return False, i
+            # 索引列必须与 payload 派生值逐项一致——否则篡改索引列即可绕过
+            # 留出集计数/重复观测检查，而本函数与 verify_ledger.py 却仍报「通过」（F3）。
+            for col_val, key in ((col_eval_id, "eval_set_id"),
+                                 (col_eval_role, "eval_set_role"),
+                                 (col_change, "change_hash"),
+                                 (col_action, "action_rec_hash")):
+                if col_val != e.get(key):
+                    return False, i
             expect = digest({"prev": prev, "rec": rec_h})
             if e.get("chain_hash") != expect or col_chain != expect:
                 return False, i

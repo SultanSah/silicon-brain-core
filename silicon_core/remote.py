@@ -20,6 +20,8 @@ import socketserver
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import (
@@ -105,6 +107,7 @@ class _Server:
         self.cfg: Dict[str, Any] = {}
         self._config_locked: bool = False
         self.session: Optional[Session] = None
+        self._owner: Any = None          # 拥有已 attach 会话的连接令牌（stdio 模式为 None）
         self._windows: Dict[str, PublicWindow] = {}
         if operator_config is not None:
             self.cfg = _validate_config(operator_config)
@@ -117,7 +120,7 @@ class _Server:
     def _strip_chain(self, rec: Dict[str, Any]) -> Dict[str, Any]:
         return {k: v for k, v in rec.items() if k not in ("prev_hash", "chain_hash")}
 
-    def handle(self, req: Dict[str, Any]) -> Dict[str, Any]:
+    def handle(self, req: Dict[str, Any], owner: Any = None) -> Dict[str, Any]:
         if not isinstance(req, dict):
             raise CoreError("请求必须是对象")
         op = req.get("op")
@@ -155,10 +158,15 @@ class _Server:
                 anchor_log=AnchorLog(anchor) if anchor else None,
                 counter_log=HoldoutCounterLog(counter_log_path) if counter_log_path else None,
             )
+            self._owner = owner
             return {"ok": True, "criterion_pid": criterion.as_plugin().pid,
                     "sandbox_tier": tier}
         if self.session is None:
             raise CoreError("尚未 attach")
+        # 共享服务只允许 attach 的那条连接操作会话：新连接即使不 attach 直接发
+        # step/verify/export 也必须被拒绝（否则会话可被任意重连复用）。
+        if owner is not None and self._owner is not None and owner is not self._owner:
+            raise CoreError("该连接未 attach 本会话（会话属于另一连接），拒绝复用")
         if op == "step":
             judgment = build_judgment(req.get("judgment"))
             action = req.get("action")
@@ -192,17 +200,20 @@ class _Server:
             return {"ok": True, "record": self._strip_chain(rec)}
         if op == "propose_change":
             self.session._assert_active()
+            # 时间戳由服务端受信任时钟写入：客户端传来的 proposed_at 一律忽略，
+            # 否则提案方回填时间即可零等待关闭公开窗口（F1）。
             rec = make_change_record(
                 change_hash=req.get("change_hash"),
                 field_path=req.get("field_path"),
                 old_value=req.get("old_value"),
                 new_value=req.get("new_value"),
-                proposed_at=req.get("proposed_at"),
+                proposed_at=time.time(),
             )
             self.session.ledger.append(rec)
             self.session._auto_anchor()
             return {"ok": True, "record": self._strip_chain(rec)}
         if op == "window_open":
+            self.session._assert_active()
             ch = req.get("change_hash")
             w = PublicWindow(self.session.ledger, ch)
             self._windows[ch] = w
@@ -210,6 +221,7 @@ class _Server:
                     "change_fields": list(w.change_fields),
                     "opened_at": w.opened_at, "lower_bound": w.lower_bound}
         if op == "window_object":
+            self.session._assert_active()
             ch = req.get("change_hash")
             w = self._windows.get(ch) or PublicWindow(self.session.ledger, ch)
             self._windows[ch] = w
@@ -223,10 +235,12 @@ class _Server:
             self.session._auto_anchor()
             return {"ok": True, "standing": standing}
         if op == "window_close":
+            self.session._assert_active()
             ch = req.get("change_hash")
             w = self._windows.get(ch) or PublicWindow(self.session.ledger, ch)
             self._windows[ch] = w
-            outcome = w.close(now=req.get("now"))
+            # 关闭时刻同样取服务端受信任时钟，忽略客户端 now（F1）。
+            outcome = w.close(now=time.time())
             self.session._auto_anchor()
             return {"ok": True, "outcome": outcome}
         if op == "window_replay":
@@ -289,28 +303,41 @@ def serve_stdio(stdin, stdout,
 
 class _TCPServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
+    daemon_threads = True
 
     def __init__(self, addr: Tuple[str, int], operator_config: Dict[str, Any]) -> None:
         self.operator_config = _validate_config(operator_config)
+        # 服务端状态在连接间共享：重连/多客户端看到同一个账本、会话与窗口（F8）。
+        self.state = _Server(operator_config=self.operator_config)
+        self.state_lock = threading.Lock()
         super().__init__(addr, _TCPHandler)
+
+    def server_close(self) -> None:
+        try:
+            self.state.close()
+        finally:
+            super().server_close()
 
 
 class _TCPHandler(socketserver.StreamRequestHandler):
     def handle(self) -> None:
-        server = _Server(operator_config=self.server.operator_config)  # type: ignore[attr-defined]
+        srv = self.server  # type: ignore[assignment]
+        owner = object()   # 每个 TCP 连接一个独立令牌
         try:
             for raw in self.rfile:
                 line = raw.decode("utf-8", "replace").strip()
                 if not line:
                     continue
                 try:
-                    resp = server.handle(json.loads(line))
+                    req = json.loads(line)
+                    with srv.state_lock:  # type: ignore[attr-defined]
+                        resp = srv.state.handle(req, owner=owner)  # type: ignore[attr-defined]
                 except Exception as exc:  # noqa: BLE001
                     resp = {"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)}
                 self.wfile.write((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
                 self.wfile.flush()
         finally:
-            server.close()
+            pass
 
 
 def serve_tcp(host: str, port: int, operator_config: Dict[str, Any]) -> _TCPServer:
@@ -350,14 +377,20 @@ class RemoteSession:
                 json.dump(config, fh, ensure_ascii=False)
             self._tmp_cfg = cfg_path
             self._proc = subprocess.Popen(
-                [python or sys.executable, os.path.join(root, "remote_server.py"),
+                [python or sys.executable, "-X", "utf8",
+                 os.path.join(root, "remote_server.py"),
                  "--config", cfg_path],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1,
+                encoding="utf-8", errors="replace",
             )
             self._rfile = self._proc.stdout
             self._wfile = self._proc.stdin
-        self._req({"op": "attach", "artifact": artifact, "sig": sig,
-                   "session_id": session_id})
+        try:
+            self._req({"op": "attach", "artifact": artifact, "sig": sig,
+                       "session_id": session_id})
+        except Exception:
+            self.close()
+            raise
 
     @classmethod
     def connect_tcp(cls, host: str, port: int, artifact: Dict[str, Any],
@@ -425,8 +458,9 @@ class RemoteSession:
             "evidence_ref": evidence_ref, "evidence_hash": evidence_hash,
         })
 
-    def window_close(self, change_hash: str, now: float) -> Dict[str, Any]:
-        return self._req({"op": "window_close", "change_hash": change_hash, "now": now})
+    def window_close(self, change_hash: str, now: Optional[float] = None) -> Dict[str, Any]:
+        # 兼容旧签名；服务端忽略 now，使用自己的受信任时钟。
+        return self._req({"op": "window_close", "change_hash": change_hash})
 
     def window_replay(self, change_hash: str) -> Tuple[bool, Optional[str]]:
         r = self._req({"op": "window_replay", "change_hash": change_hash})

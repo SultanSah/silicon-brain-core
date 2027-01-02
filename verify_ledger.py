@@ -27,6 +27,9 @@ def _load_ledger(path: str):
 
 def main(argv):
     args = list(argv[1:])
+    if args and args[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
     counter_path = None
     if "--counter-log" in args:
         idx = args.index("--counter-log")
