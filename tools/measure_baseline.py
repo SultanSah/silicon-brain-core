@@ -27,6 +27,12 @@ from typing import Any, Dict, List, Optional
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TZ = _dt.timezone(_dt.timedelta(hours=8))
 
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="replace")
+    except Exception:
+        pass
+
 
 def _run(args: List[str], timeout: int = 900) -> Dict[str, Any]:
     env = dict(os.environ)

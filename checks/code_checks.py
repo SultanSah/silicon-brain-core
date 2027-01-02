@@ -12,6 +12,12 @@ import ast
 import os
 import sys
 
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="replace")
+    except Exception:
+        pass
+
 FAILS = []
 CHECKS = []
 

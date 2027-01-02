@@ -13,6 +13,12 @@ import re
 import sys
 from typing import Dict, List, Set, Tuple
 
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="replace")
+    except Exception:
+        pass
+
 FAILS: List[str] = []
 CHECKS: List[Tuple[str, str]] = []
 

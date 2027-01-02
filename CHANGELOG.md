@@ -39,7 +39,7 @@
 
 - 新增回归：L0 8 项（F1–F8）+ 世界模型 4 项；自检 **146 + 19 = 165** 项全过。
 - 新增探针 8 条：窗口回填、负成本、SQLite 索引列、`may_stop`、终止后写反对、TCP 重连/裸连接复用、负成本记录、畸形判据产物；探针 **26 / 26** 全拦住。
-- Windows 默认 GBK 控制台：8 条仓库脚本 **8/8 exit 0**；`PYTHONUTF8=1` 模式同样全过。
+- Windows 默认 GBK 控制台：8 条仓库脚本 **8/8 exit 0**；`PYTHONIOENCODING=cp1252`（模拟 GitHub Windows runner）同样全部 exit 0；`PYTHONUTF8=1` 模式同样全过。
 - CI：`ubuntu-latest` / `windows-latest` × Python `3.11` / `3.13` 矩阵；最小权限、超时、并发取消；新增 `tools/measure_baseline.py --no-write`。
 - 文档：README 旧数字（131/13）清零；CONTRIBUTING 验证清单改为 8 条；`remote_server.py` 强制 `--config`。
 
